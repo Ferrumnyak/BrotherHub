@@ -128,6 +128,7 @@ fn send(tx: &Tx, msg: ServerMsg) {
 
 struct Peer {
     name: String,
+    direct: bool,
     /// Пропуск для возвращения после обрыва связи.
     token: String,
     /// `None` — связь пропала, ждём переподключения.
@@ -269,6 +270,7 @@ impl Room {
             .map(|(id, p)| Member {
                 id: *id,
                 name: p.name.clone(),
+                direct: p.direct,
                 online: p.tx.is_some(),
                 in_voice: p.in_voice,
                 mic: p.mic,
@@ -541,7 +543,8 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, ip: IpAddr) {
         }
         let is_chat = matches!(
             cmd,
-            ClientMsg::Chat { .. } | ClientMsg::Suggest { .. } | ClientMsg::SuggestMany { .. }
+            ClientMsg::Chat { .. } | ClientMsg::Direct { .. } | ClientMsg::RefreshVoice
+                | ClientMsg::Suggest { .. } | ClientMsg::SuggestMany { .. }
         );
         if !messages.allow() || (is_chat && !chat.allow()) {
             flood_warnings += 1;
@@ -607,6 +610,7 @@ async fn handle_command(
         resume,
         avatar,
         device,
+        direct,
     } = cmd
     {
         let avatar = clean_avatar(avatar);
@@ -647,6 +651,7 @@ async fn handle_command(
                     let peer = r.peers.get_mut(&id).expect("только что нашли");
                     peer.tx = Some(tx.clone());
                     peer.conn = conn;
+                    peer.direct = direct;
                     peer.gone_since = None;
                     if avatar.is_some() {
                         peer.avatar = avatar;
@@ -674,6 +679,7 @@ async fn handle_command(
         r.broadcast(&ServerMsg::MemberJoined {
             member: Member {
                 id,
+                direct,
                 name: name.clone(),
                 online: true,
                 in_voice: false,
@@ -688,6 +694,7 @@ async fn handle_command(
             id,
             Peer {
                 name: name.clone(),
+                direct,
                 token: token.clone(),
                 tx: Some(tx.clone()),
                 conn,
@@ -716,13 +723,30 @@ async fn handle_command(
         *seat = None;
         return false;
     };
-    let Some(name) = room.peers.get(&id).map(|p| p.name.clone()) else {
+    let Some(name) = room.peers.get(&id).filter(|p| p.conn == conn).map(|p| p.name.clone()) else {
         // Нас исключили, а клиент ещё что-то шлёт.
         *seat = None;
         return error("ты больше не в этой комнате");
     };
 
-    if let ClientMsg::Chat { text, reply } = cmd {
+    if matches!(cmd, ClientMsg::RefreshVoice) {
+        let Some(lk) = &state.config.livekit else {
+            return error("голос на сервере не настроен");
+        };
+        send(tx, ServerMsg::VoiceAccess {
+            voice: VoiceAccess {
+                url: lk.url.clone(),
+                token: lk.join_token(&room_name, id, &name),
+            },
+        });
+        return false;
+    }
+
+    let target = match &cmd {
+        ClientMsg::Direct { to, .. } => Some(*to),
+        _ => None,
+    };
+    if let ClientMsg::Chat { text, reply } | ClientMsg::Direct { text, reply, .. } = cmd {
         let text = text.trim();
         if text.is_empty() {
             return false;
@@ -734,12 +758,20 @@ async fn handle_command(
             name: r.name.chars().take(MAX_NAME_LEN).collect(),
             text: r.text.chars().take(MAX_REPLY_LEN).collect(),
         });
-        room.broadcast(&ServerMsg::Chat {
-            from: id,
-            name,
-            text: text.to_string(),
-            reply,
-        });
+        if let Some(to) = target {
+            let Some(dest) = room.peers.get(&to)
+                .filter(|p| p.direct && to != id)
+                .and_then(|p| p.tx.as_ref()) else {
+                return error("личное сообщение не отправлено — получатель недоступен");
+            };
+            let msg = ServerMsg::Direct { from: id, to, name, text: text.to_string(), reply };
+            if dest.try_send(msg.clone()).is_err() {
+                return error("личное сообщение не отправлено — попробуй ещё раз");
+            }
+            send(tx, msg);
+        } else {
+            room.broadcast(&ServerMsg::Chat { from: id, name, text: text.to_string(), reply });
+        }
         return false;
     }
 
@@ -971,6 +1003,8 @@ fn handle_host_command(
         ClientMsg::Join { .. }
         | ClientMsg::Leave
         | ClientMsg::Chat { .. }
+        | ClientMsg::Direct { .. }
+        | ClientMsg::RefreshVoice
         | ClientMsg::Suggest { .. }
         | ClientMsg::RemoveSuggestion { .. }
         | ClientMsg::Loaded { .. }

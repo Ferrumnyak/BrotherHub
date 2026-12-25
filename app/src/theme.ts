@@ -5,7 +5,7 @@ import { emit, listen } from "@tauri-apps/api/event";
 import { IS_ANDROID } from "./platform";
 
 export const THEMES = [
-  { id: "popcorn", title: "Попкорн", swatch: ["#0f0d10", "#f2c879", "#c25a63"] },
+  { id: "popcorn", title: "Попкорн", swatch: ["#0f0d10", "#e8c994", "#c25a63"] },
   { id: "neon", title: "Неон-кино", swatch: ["#0e0b1a", "#ff5fa2", "#8b9dff"] },
   { id: "sunset", title: "Закат", swatch: ["#140c14", "#ff8a4c", "#ffb3c6"] },
   { id: "mint", title: "Мята", swatch: ["#0c1112", "#5eead4", "#ffb38a"] },
@@ -23,7 +23,7 @@ export function savedTheme(): ThemeId {
   } catch {
     // Нет хранилища — тема по умолчанию.
   }
-  return "popcorn";
+  return "mint";
 }
 
 function apply(theme: ThemeId) {

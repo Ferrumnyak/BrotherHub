@@ -26,7 +26,7 @@ pub fn logs_root() -> Option<PathBuf> {
 }
 
 /// Начать журнал этого запуска. Вызывается один раз в самом начале.
-pub fn init() {
+pub fn init(version: &str) {
     let dir = SESSION_DIR.get_or_init(|| {
         let root = logs_root()?;
         std::fs::create_dir_all(&root).ok()?;
@@ -56,7 +56,7 @@ pub fn init() {
 
     info(format!(
         "BrotherHub {} ({} {})",
-        env!("CARGO_PKG_VERSION"),
+        version,
         std::env::consts::OS,
         std::env::consts::ARCH
     ));

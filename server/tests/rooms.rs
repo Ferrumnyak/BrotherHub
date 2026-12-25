@@ -95,6 +95,35 @@ async fn first_member_is_host_and_chat_reaches_everyone() {
 }
 
 #[tokio::test]
+async fn direct_stays_between_two_online_clients() {
+    let url = start(Config::default()).await;
+    let (mut other, _) = Client::join(&url, "r", "третий").await;
+    let (mut outside, wo) = Client::join(&url, "other", "другая комната").await;
+    let mut a = Client::connect(&url).await;
+    let mut b = Client::connect(&url).await;
+    for (client, name) in [(&mut a, "Аня"), (&mut b, "Боря")] {
+        client.send(json!({"type":"join","name":name,"room":"r","direct":true})).await;
+        other.expect("member_joined").await;
+    }
+    let wa = a.expect("welcome").await;
+    let wb = b.expect("welcome").await;
+    assert_eq!(wb["members"][1]["direct"], true);
+    a.send(json!({"type":"direct","to":wb["you"],"text":"только тебе"})).await;
+    let received = b.expect("direct").await;
+    assert_eq!(received["from"], wa["you"]);
+    assert_eq!(received["text"], "только тебе");
+    assert_eq!(a.expect("direct").await, received);
+    for to in [&wo["you"], &wb["members"][0]["id"], &wa["you"]] {
+        a.send(json!({"type":"direct","to":to,"text":"нет"})).await;
+        a.expect("error").await;
+    }
+    a.send(json!({"type":"chat","text":"всем"})).await;
+    assert_eq!(other.next().await["text"], "всем");
+    outside.send(json!({"type":"chat","text":"проверка"})).await;
+    assert_eq!(outside.next().await["text"], "проверка");
+}
+
+#[tokio::test]
 async fn only_host_controls_playback() {
     let url = start(Config::default()).await;
     let (mut a, _) = Client::join(&url, "r", "Аня").await;

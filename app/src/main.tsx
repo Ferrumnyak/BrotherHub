@@ -2,7 +2,6 @@ import React from "react";
 import { invoke } from "@tauri-apps/api/core";
 import ReactDOM from "react-dom/client";
 import App, { ControlsOverlay } from "./App";
-import PlayerSetup from "./PlayerSetup";
 import { ReactionsLayer } from "./Reactions";
 import { AppContextMenu, blockBrowserMenu } from "./ContextMenu";
 import { TitleBar } from "./TitleBar";
@@ -16,6 +15,7 @@ import "@fontsource/manrope/700.css";
 import "@fontsource/unbounded/500.css";
 import "@fontsource/unbounded/700.css";
 import "./styles.css";
+import "./room.css";
 import { initTheme } from "./theme";
 
 if (IS_ANDROID) {
@@ -68,9 +68,7 @@ ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
       <div className="app-shell">
         {!IS_ANDROID && <TitleBar />}
         <div className="app-body">
-          <PlayerSetup>
-            <App />
-          </PlayerSetup>
+          <App />
         </div>
         <AppContextMenu />
       </div>

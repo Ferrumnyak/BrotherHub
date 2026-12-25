@@ -6,6 +6,7 @@ export type MemberId = number;
 export interface Member {
   id: MemberId;
   name: string;
+  direct?: boolean;
   /** false — связь пропала, ждём переподключения. */
   online: boolean;
   /** Подключён к голосу. */
@@ -61,9 +62,14 @@ export type ClientMsg =
       name: string;
       password?: string | null;
       resume?: string | null;
+      avatar?: string | null;
+      device?: string | null;
+      direct?: boolean;
     }
   | { type: "leave" }
   | { type: "chat"; text: string; reply?: ChatReply | null }
+  | { type: "direct"; to: MemberId; text: string; reply?: ChatReply | null }
+  | { type: "refresh_voice" }
   | { type: "typing" }
   | { type: "profile"; status: string | null; avatar: string | null }
   | { type: "suggest_many"; media: string[] }
@@ -106,6 +112,8 @@ export type ServerMsg =
   | { type: "kicked"; by: string }
   | { type: "host_changed"; host: MemberId }
   | { type: "chat"; from: MemberId; name: string; text: string; reply?: ChatReply | null }
+  | { type: "direct"; from: MemberId; to: MemberId; name: string; text: string; reply?: ChatReply | null }
+  | { type: "voice_access"; voice: VoiceAccess }
   | { type: "typing"; id: MemberId }
   | { type: "member_profile"; id: MemberId; status: string | null; avatar: string | null }
   | {

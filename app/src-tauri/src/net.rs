@@ -90,6 +90,7 @@ pub async fn connect(
         resume: resume.filter(|t| !t.is_empty()),
         avatar,
         device: device.filter(|d| !d.is_empty()),
+        direct: true,
     };
     *conn.token.lock().unwrap() = None;
     tauri::async_runtime::spawn(supervise(Supervisor {

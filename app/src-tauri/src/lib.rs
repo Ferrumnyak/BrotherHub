@@ -47,9 +47,10 @@ use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let context = tauri::generate_context!();
     #[cfg(desktop)]
     {
-        logs::init();
+        logs::init(&context.package_info().version.to_string());
         update::cleanup();
     }
 
@@ -84,7 +85,7 @@ pub fn run() {
                 if let Ok(dir) = app.path().app_local_data_dir() {
                     tools::set_data_dir(dir);
                 }
-                logs::init();
+                logs::init(&app.package_info().version.to_string());
                 dpi::start_saved();
             }
             let session = session::Session::start(app.handle().clone());
@@ -119,8 +120,10 @@ pub fn run() {
         overlay::overlay_interactive,
         overlay::overlay_close,
         ptt::ptt_set_key,
+        ptt::ptt_set_delay,
         ptt::ptt_capture,
         ptt::mute_set_key,
+        session::player_ready,
         tools::player_tools,
         tools::player_setup,
         dpi::dpi_status,
@@ -205,7 +208,7 @@ pub fn run() {
     ]);
 
     builder
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("не удалось запустить BrotherHub");
 }
 

@@ -33,6 +33,9 @@ pub enum ClientMsg {
         /// тот её хозяин: вернувшись, он снова получает пульт.
         #[serde(default)]
         device: Option<String>,
+        /// Клиент умеет принимать личные сообщения.
+        #[serde(default)]
+        direct: bool,
     },
     /// Выйти из комнаты насовсем (без ожидания переподключения).
     Leave,
@@ -42,6 +45,14 @@ pub enum ClientMsg {
         #[serde(default)]
         reply: Option<ChatReply>,
     },
+    /// Отдельный тип: старый сервер никогда не примет это за общий чат.
+    Direct {
+        to: MemberId,
+        text: String,
+        #[serde(default)]
+        reply: Option<ChatReply>,
+    },
+    RefreshVoice,
     /// Я печатаю — чтобы остальные видели «… печатает».
     Typing,
     /// Мой статус («отошёл») и аватарка. `None` — без статуса / как по умолчанию.
@@ -160,6 +171,14 @@ pub enum ServerMsg {
         #[serde(default)]
         reply: Option<ChatReply>,
     },
+    Direct {
+        from: MemberId,
+        to: MemberId,
+        name: String,
+        text: String,
+        reply: Option<ChatReply>,
+    },
+    VoiceAccess { voice: VoiceAccess },
     /// Участник печатает.
     Typing {
         id: MemberId,
@@ -276,6 +295,8 @@ pub struct VoiceAccess {
 pub struct Member {
     pub id: MemberId,
     pub name: String,
+    #[serde(default)]
+    pub direct: bool,
     /// `false` — связь пропала, ждём переподключения.
     #[serde(default = "yes")]
     pub online: bool,

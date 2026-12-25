@@ -3,7 +3,7 @@
 #   BrotherHub-<версия>-portable.zip  — без установки (для первого раза);
 #   BrotherHub-<версия>-portable.exe  — им обновляется portable-версия;
 #   latest.json                       — по нему приложения узнают о новой версии.
-# Все четыре файла выкладываются в GitHub Releases (см. docs\BUILD-INSTALLER.md).
+# Эти файлы и собранные APK выкладываются в GitHub Releases (см. docs\BUILD-INSTALLER.md).
 #
 # Запуск из корня репозитория:
 #   powershell -ExecutionPolicy Bypass -File scripts\release.ps1 -Notes "Что нового"
@@ -109,8 +109,12 @@ if ($buildPc) {
     $tries = 0
     while ($null -eq $password) {
         $secure = Read-Host "Пароль ключа подписи обновлений (проверь раскладку и Caps Lock)" -AsSecureString
-        $typed = [Runtime.InteropServices.Marshal]::PtrToStringAuto(
-            [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure))
+        $ptr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+        try { $typed = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr) }
+        finally {
+            [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr)
+            $secure.Dispose()
+        }
         if (Test-KeyPassword $typed) {
             $password = $typed
         } else {
@@ -124,7 +128,7 @@ if ($buildPc) {
     Write-Host "Пароль ключа подходит." -ForegroundColor Green
 
     # ---------- Сборка ----------
-    Write-Host "Собираю BrotherHub $version для сервера $server..."
+    Write-Host "Собираю BrotherHub $version..."
 
     $env:VITE_DEFAULT_SERVER = $server
     $env:TAURI_SIGNING_PRIVATE_KEY = $key
@@ -156,17 +160,13 @@ if ($buildPc) {
     $portableExe = Join-Path $releaseDir $portableName
     Copy-Item $exe $portableExe -Force
 
-    $folder = Join-Path $releaseDir "BrotherHub"
-    if (Test-Path $folder) {
-        try { Remove-Item $folder -Recurse -Force }
-        catch { throw "Не удалось удалить $folder — закрой BrotherHub, запущенный из этой папки (и значок в трее), и запусти скрипт снова." }
-    }
+    # Отдельный каталог для каждой сборки. Старые распакованные копии не трогаем.
+    $folder = Join-Path $releaseDir ("staging-" + [guid]::NewGuid().ToString("N") + "\BrotherHub")
     New-Item -ItemType Directory -Force -Path $folder | Out-Null
     Copy-Item $exe (Join-Path $folder "BrotherHub.exe")
     Copy-Item (Join-Path $root "docs\THIRD-PARTY.md") $folder
     $zip = Join-Path $releaseDir "BrotherHub-$version-portable.zip"
-    if (Test-Path $zip) { Remove-Item $zip -Force }
-    Compress-Archive -Path $folder -DestinationPath $zip
+    Compress-Archive -LiteralPath $folder -DestinationPath $zip -Force
 }
 
 # ---------- Android: APK ----------
@@ -296,6 +296,7 @@ if ($all) {
             version = $androidVersion
             url     = "$base/$apkName"
         }
+        if ($apk32Name) { $latest["android"]["url_armv7"] = "$base/$apk32Name" }
     }
     # macOS собирается на Mac (scripts/release-mac.sh). Если его папку
     # release/macos положили сюда, в release\macos, — добавляем её часть.

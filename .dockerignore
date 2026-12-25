@@ -2,6 +2,7 @@
 .github
 target
 release
+release.env
 app/node_modules
 app/dist
 app/src-tauri/gen

@@ -1,7 +1,7 @@
-/* BrotherHub — «Кинозал для своих».
-   Тёмный бархатный зал, тёплый свет лампы над экраном. */
+/* BrotherHub — общие элементы, темы и кинозал. */
 
 :root {
+  --ease: cubic-bezier(.22, 1, .36, 1);
   /* Тема «Попкорн» — по умолчанию. Остальные — ниже, [data-theme]. */
   --hall: #0f0d10;        /* фон зала */
   --hall-deep: #0b090c;   /* самый тёмный — левая часть экрана входа */
@@ -15,7 +15,7 @@
   --quiet: #2a2428;       /* тихие кнопки */
   --quiet-hover: #352d32;
   --bubble: #241f23;      /* чужие сообщения в чате */
-  --lamp: #f2c879;        /* акцент: главные действия, кто говорит */
+  --lamp: #e8c994;        /* акцент: главные действия, кто говорит */
   --lamp-soft: #f7dca6;
   --lamp-ink: #2a1d12;    /* текст на акценте */
   --lamp-tint: #2b2418;   /* фон подсказок с акцентом */
@@ -30,7 +30,7 @@
   --dim: #7b706a;         /* подписи на видео-заглушке */
   --seat: #3a272c;        /* пустые кресла на экране входа */
   --shade-rgb: 15, 13, 16;
-  --accent-rgb: 242, 200, 121;
+  --accent-rgb: 232, 201, 148;
 
   --radius: 12px;
   --radius-sm: 8px;
@@ -244,7 +244,7 @@ button {
   font: inherit;
   font-weight: 600;
   cursor: pointer;
-  transition: background 0.15s, color 0.15s;
+  transition: background-color 140ms var(--ease), color 140ms var(--ease);
 }
 
 button:disabled {
@@ -314,114 +314,289 @@ button.icon:hover {
   cursor: pointer;
 }
 
-/* ---------- Экран входа ---------- */
+/* ---------- Вход и голосовая комната ---------- */
 
+/* Цвет темы остаётся у основного действия и индикатора речи. */
+.login, .titlebar, .room {
+  --hall: #17181a;
+  --hall-deep: #101113;
+  --surface: #131416;
+  --raised: #212225;
+  --raised-2: #2b2c2f;
+  --quiet: #252629;
+  --quiet-hover: #313235;
+  --popover: #232427;
+  --popover-hover: #393a3e;
+  --bubble: #242529;
+  --line: #ffffff14;
+  --line-strong: #ffffff29;
+  --text: #f5f4f1;
+  --text-2: #cfced0;
+  --muted: #a6a6ad;
+  --dim: var(--muted);
+  --velvet: #ff9a9f;
+  --warn: #39262d;
+  --warn-text: #ffbaba;
+  --live: #83dcb2;
+  --lamp-tint: rgba(var(--accent-rgb), .09);
+  --radius: 12px;
+  --radius-sm: 10px;
+  --pill: 8px;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.login, html:not(.android) .room { background: var(--hall); }
 .login {
   height: 100%;
   display: grid;
-  grid-template-columns: 1.1fr 1fr;
+  grid-template-columns: minmax(0, 1fr) clamp(464px, 46%, 720px);
+  grid-template-rows: minmax(0, 1fr);
 }
-
 .login-art {
-  position: relative;
-  overflow: hidden;
-  display: flex;
-  flex-direction: column;
-  justify-content: flex-end;
-  padding: 56px;
-  background: var(--hall-deep);
-}
-
-/* Свет над экраном — единственная «декорация» в приложении. */
-.login-art .lamp {
-  position: absolute;
-  left: 50%;
-  top: -140px;
-  width: 560px;
-  height: 440px;
-  margin-left: -280px;
-  border-radius: 50%;
-  background: radial-gradient(closest-side, rgba(var(--accent-rgb), 0.26), rgba(var(--accent-rgb), 0));
-}
-
-.login-art .screen {
-  position: absolute;
-  left: 56px;
-  right: 56px;
-  top: 16%;
-  height: 26%;
-  border-radius: 10px;
-  background: var(--lamp);
-  opacity: 0.9;
-}
-
-.login-art .seats {
-  position: absolute;
-  left: 56px;
-  right: 56px;
-  top: 49%;
   display: grid;
-  grid-template-columns: repeat(6, 1fr);
-  gap: 10px;
+  align-items: center;
+  overflow: hidden;
+  background: var(--hall-deep);
+  border-right: 1px solid var(--line);
 }
-
-.login-art .seats span {
-  height: 26px;
-  border-radius: 9px 9px 4px 4px;
-  background: var(--seat);
-}
-
 .login-brand {
-  position: relative;
+  min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  align-items: flex-start;
+  gap: 12px;
+  --inset: clamp(32px, 5vw, 120px);
 }
-
 .wordmark {
-  font-family: "Unbounded", "Segoe UI", sans-serif;
-  font-weight: 700;
-  font-size: 40px;
-  letter-spacing: -0.02em;
-  line-height: 1.05;
+  margin-left: var(--inset);
+  font: 500 clamp(32px, 4.4vw, 80px)/1.16 "Unbounded", "Segoe UI", sans-serif;
+  letter-spacing: -.025em;
 }
-
-.login-brand p {
-  max-width: 30ch;
-  color: var(--text-2);
-  font-size: 16px;
-  line-height: 1.5;
-}
-
-.login-side {
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  padding: 56px 64px;
-}
-
-.login-form {
+.login-brand p { margin-left: var(--inset); font-size: clamp(16px, 1.6vw, 24px); color: var(--text-2); }
+.voice-print {
   width: 100%;
-  max-width: 340px;
+  height: clamp(96px, 38vh, 420px);
+  margin-block: clamp(4px, 2vh, 24px);
+  fill: none;
+  stroke: var(--lamp);
+}
+.login-features, .login-features span {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.login-features { color: var(--text-2); margin: 0 var(--inset); flex-wrap: wrap; gap: 12px 24px; }
+@media (min-width: 801px) and (max-width: 967px) {
+  .login-features { flex-direction: column; align-items: flex-start; }
+  .login-brand .voice-print { height: 26vh; }
+}
+.login-features svg { color: var(--muted); }
+.login-side {
+  min-width: 0;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  align-items: center;
+  padding: clamp(20px, 4vh, 48px) 32px;
 }
-
-.login-form h1 {
-  font-family: "Unbounded", "Segoe UI", sans-serif;
+.login-form {
+  margin-block: auto;
+  width: 100%;
+  max-width: 408px;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.login-form h1 { font-size: 32px; line-height: 40px; font-weight: 600; margin-bottom: 8px; }
+.login-mic { margin-top: 4px; }
+.mic-summary {
+  width: 100%;
+  height: auto;
+  min-height: 44px;
+  padding: 8px 0;
   font-weight: 500;
-  font-size: 20px;
+  gap: 8px;
+  text-align: left;
 }
-
-.login-form label {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
+.mic-summary svg { flex: none; color: var(--muted); }
+.mic-summary span { margin-left: auto; text-align: right; color: var(--text-2); }
+.mic-summary:hover span, .mic-summary[aria-expanded=true] svg { color: var(--lamp); }
+.mic-summary[aria-expanded=true] svg:last-child { transform: rotate(90deg); }
+#mic-preferences:not([hidden]) { display: flex; flex-direction: column; gap: 16px; padding: 8px 0; }
+#mic-preferences .mic-modes legend { position: absolute; clip-path: inset(50%); }
+.login-mic + .join-muted { margin-top: -12px; }
+.login-form .join-muted input {
+  appearance: none;
+  cursor: pointer;
+  width: 36px;
+  height: 22px;
+  margin-left: auto;
+  border-radius: 12px;
+  background: var(--raised-2);
+  border: 1px solid var(--line-strong);
+}
+.join-muted input::before {
+  content: "";
+  display: block;
+  width: 14px;
+  height: 14px;
+  margin: 3px;
+  border-radius: 50%;
+  background: var(--text-2);
+  transition: transform 160ms var(--ease);
+}
+.login-form .join-muted input:checked { background: var(--lamp); }
+.join-muted input:checked::before { transform: translateX(14px); background: var(--lamp-ink); }
+@media (forced-colors: active) {
+  .login-form .join-muted input { appearance: auto; }
+  .login-form .join-muted input::before { display: none; }
+}
+.login-form label, .mic-modes legend {
   color: var(--text-2);
-  font-size: 13px;
+  font-size: 14px;
+  line-height: 20px;
   font-weight: 500;
 }
+.login-form label { display: flex; flex-direction: column; gap: 8px; }
+.login-form input:not([type]), .login-form input[type="password"] {
+  height: 48px;
+  font-size: 16px;
+  padding-inline: 12px;
+  border-color: var(--line-strong);
+}
+.login-field { display: flex; align-items: center; position: relative; }
+.login-field > :first-child { position: absolute; left: 16px; pointer-events: none; color: var(--muted); }
+.login-field > .seat:first-child { left: 10px; }
+.login-form .login-field input:not([type]) { padding-left: 52px; }
+.login-form .login-field input:focus { border-color: var(--lamp); }
+.login-form .join-muted { flex-direction: row-reverse; justify-content: space-between; font-weight: 400; gap: 12px; align-items: center; min-height: 36px; }
+.join-muted input, .setting-check input { flex: none; width: 16px; height: 16px; margin: 0; accent-color: var(--lamp); }
+.login-form button[type="submit"].primary { gap: 12px; height: 48px; font-size: 16px; font-weight: 600; border-radius: 10px; }
+.login-form .login-version { border-top: 1px solid var(--line); padding-top: 12px; font-size: 12px; }
+.login-form .login-version button { color: var(--text-2); font-weight: 500; margin-left: auto; min-height: 32px; }
+@media (max-width: 520px), (pointer: coarse) {
+  .login-form .login-version button, .login-form .mic-binding button { min-height: 44px; }
+  .login-form .mic-binding button.icon { width: 44px; }
+  .login-form .login-version { padding-top: 4px; }
+}
+.login-extras { display: flex; align-items: start; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.login-extras:has([open]) { flex-direction: column; align-items: stretch; }
+.login-form .server-settings { display: block; min-width: 0; }
+.login-form .server-settings summary { color: var(--muted); gap: 8px; line-height: 20px; padding-block: 4px; }
+.login-form .server-settings summary:hover, .login-form .server-settings[open] summary { color: var(--text); }
+.login-form .server-settings[open] summary { margin-bottom: 12px; }
+.login .join-muted, .room .setting-check { cursor: pointer; }
+.join-muted input:focus-visible, .setting-check input:focus-visible { box-shadow: 0 0 0 3px var(--hall), 0 0 0 5px var(--lamp); }
+@media (min-width: 801px) and (max-height: 560px) {
+  .login-brand { gap: 8px; }
+  .voice-print { margin: 0; height: 28vh; }
+  .login-side { padding-block: 16px; }
+}
+@media (max-height: 704px) {
+  .login-form { gap: 12px; }
+  .login-form h1 { margin-bottom: 0; font-size: 26px; }
+  .login-form .login-field input:not([type]) { height: 44px; }
+}
+
+/* Выбор режима одинаков на входе и в настройках. */
+.login-form .mic-modes, .room .voice-settings .mic-modes {
+  display: block;
+  min-width: 0;
+  padding: 0;
+  margin: 0;
+  border: none;
+}
+.mic-options {
+  display: grid;
+  grid-template-columns: .9fr 1.1fr;
+  min-width: 0;
+  padding: 4px;
+  gap: 4px;
+  background: var(--hall-deep);
+  border-radius: 12px;
+}
+.mic-modes legend { padding: 0 0 8px; }
+.mic-modes .radio {
+  position: relative;
+  flex-direction: row;
+  gap: 8px;
+  text-align: center;
+  justify-content: center;
+  min-height: 40px;
+  border-radius: 8px;
+  padding: 4px;
+  color: var(--muted);
+  font-size: 14px;
+  font-weight: 500;
+}
+.mic-modes .radio input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+.mic-modes .radio:hover { color: var(--text); }
+.mic-modes .radio:has(:checked) {
+  color: var(--lamp);
+  background: var(--lamp-tint);
+  box-shadow: inset 0 0 0 1px rgba(var(--accent-rgb), .32);
+}
+.mic-modes .radio:has(:focus-visible) { outline: 2px solid var(--lamp); }
+.mic-binding { display: flex; gap: 4px; align-items: center; margin-top: -8px; min-width: 0; }
+.mic-binding button.quiet {
+  flex: 1;
+  background: var(--raised);
+  justify-content: flex-start;
+  text-align: left;
+  min-width: 0;
+  gap: 8px;
+  height: auto;
+  min-height: 40px;
+  padding: 4px 12px;
+  font-size: 13px;
+  color: var(--text-2);
+  font-weight: 400;
+}
+.mic-binding button[aria-pressed="true"] { color: var(--lamp); }
+.mic-binding button.icon { flex: none; width: 32px; height: 32px; }
+.mic-binding svg { flex: none; }
+.mic-binding strong { color: var(--lamp); margin-left: auto; font-weight: 500; }
+kbd {
+  display: inline-block;
+  padding: 2px 6px;
+  font: 500 12px/16px "Manrope", sans-serif;
+  background: var(--raised-2);
+  border: 1px solid var(--line-strong);
+  border-bottom-width: 2px;
+  color: var(--text);
+  border-radius: 4px;
+}
+.mic-binding kbd { margin-left: auto; max-width: 55%; text-align: center; overflow-wrap: anywhere; }
+.ptt-delay .setting-label, .ptt-delay .setting-label span {
+  display: flex;
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+}
+.ptt-delay input[type="number"] {
+  width: 72px;
+  height: 32px;
+  padding: 0 8px;
+  text-align: right;
+  background: var(--raised);
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+.ptt-delay input[type="range"]::-webkit-slider-thumb { opacity: 1; }
+.ptt-delay .setting-hint { color: var(--muted); }
 
 .server-settings {
   display: flex;
@@ -486,26 +661,28 @@ button.icon:hover {
   text-decoration: underline;
 }
 
-/* Узкое окно: картинка зала сверху, форма под ней. */
-@media (max-width: 860px) {
-  .login {
-    grid-template-columns: 1fr;
-    grid-template-rows: 220px 1fr;
-  }
-
-  .login-art {
-    padding: 28px 32px;
-  }
-
-  .login-art .screen,
-  .login-art .seats {
-    display: none;
-  }
-
-  .login-side {
-    padding: 28px 32px;
-    justify-content: flex-start;
-  }
+@media (max-width: 800px) {
+  .login { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); }
+  .login-art { padding: 20px; border-right: 0; border-bottom: 1px solid var(--line); }
+  .login-brand { display: flex; flex-direction: row; align-items: center; justify-content: center; gap: 12px; }
+  .voice-print { order: -1; width: 72px; height: 36px; margin: 0; }
+  .voice-print path { stroke-width: 4; }
+  .voice-print path:not(:nth-child(5n + 1)) { display: none; }
+  .wordmark { font-size: 24px; margin: 0; }
+  .login-brand p, .login-features { display: none; }
+  .login-side { padding: 24px; }
+}
+@media (max-width: 800px) and (max-height: 580px) {
+  .login-art { display: none; }
+  .login { grid-template-rows: minmax(0, 1fr); }
+  html.android .login-side { padding-top: calc(var(--inset-top, env(safe-area-inset-top)) + 12px); }
+}
+@media (max-width: 400px) {
+  .login-side { padding: 16px; }
+  .login-form h1 { font-size: 24px; }
+  .login-form .radio { font-size: 13px; }
+  .login-form .radio svg { display: none; }
+  .login-brand { width: 100%; }
 }
 
 /* ---------- Первый запуск: скачивание плеера ---------- */
@@ -1067,7 +1244,6 @@ html.overlay.cursor-hidden * {
   font-weight: 700;
   font-size: 13px;
   color: var(--text);
-  transition: box-shadow 0.12s;
 }
 
 .seat.offline {
@@ -1113,7 +1289,7 @@ html.overlay.cursor-hidden * {
   border-radius: var(--radius);
   background: var(--popover);
   box-shadow: 0 16px 40px rgba(0, 0, 0, 0.5);
-  animation: menu-in 0.12s ease-out;
+  animation: menu-in 160ms var(--ease);
 }
 
 @keyframes menu-in {
@@ -1148,7 +1324,7 @@ html.overlay.cursor-hidden * {
   border-radius: 12px;
   background: var(--popover);
   box-shadow: 0 14px 36px rgba(0, 0, 0, 0.5);
-  animation: menu-in 0.1s ease-out;
+  animation: menu-in 160ms var(--ease);
 }
 
 .context-menu button {
@@ -1315,14 +1491,6 @@ button.danger-solid:hover {
   gap: 4px;
 }
 
-.composer input {
-  flex: 1;
-  min-width: 0;
-  height: 42px;
-  background: var(--hall);
-  font-size: 14px;
-}
-
 .composer button.icon {
   width: 38px;
   height: 38px;
@@ -1346,7 +1514,7 @@ button.danger-solid:hover {
   border-radius: var(--radius);
   background: var(--popover);
   box-shadow: 0 16px 40px rgba(0, 0, 0, 0.5);
-  animation: menu-in 0.12s ease-out;
+  animation: menu-in 160ms var(--ease);
 }
 
 .emoji-grid {
@@ -2224,17 +2392,6 @@ button.play:hover:not(:disabled) {
   border-color: var(--lamp);
 }
 
-.composer input {
-  height: 38px;
-  padding: 0;
-  border: none;
-  background: transparent;
-}
-
-.composer input:focus {
-  border: none;
-}
-
 .composer button.icon {
   width: 34px;
   height: 34px;
@@ -2303,37 +2460,15 @@ button.play:hover:not(:disabled) {
 }
 
 .theme-swatch {
-  display: inline-flex;
-}
-
-.theme-swatch i {
-  width: 14px;
-  height: 14px;
-  margin-left: -5px;
+  width: 12px;
+  height: 12px;
   border-radius: 50%;
-  border: 2px solid var(--raised);
-}
-
-.theme-swatch i:first-child {
-  margin-left: 0;
 }
 
 /* Меню и панели — того же радиуса */
 .member-menu,
 .emoji-picker {
   border-radius: 16px;
-}
-
-/* Экран входа */
-.login-form button.primary {
-  height: 50px;
-}
-
-.login-logo {
-  width: 72px;
-  height: 72px;
-  margin-bottom: 6px;
-  border-radius: 20px;
 }
 
 /* ----- Обзор: выбор видео на площадках ----- */
@@ -3086,23 +3221,23 @@ button.reaction-button:active:not(:disabled) svg {
 /* ----- Обновление ----- */
 
 .header-actions button.update-pill {
-  background: var(--lamp);
-  color: var(--lamp-ink);
-  font-weight: 700;
+  background: var(--raised);
+  color: var(--text-2);
+  font-weight: 500;
 }
 
 .header-actions button.update-pill:hover:not(:disabled) {
-  background: var(--lamp-soft);
+  background: var(--raised-2);
 }
 
 .update-card {
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 12px 12px 12px 16px;
-  border-radius: 16px;
-  background: var(--lamp-tint);
-  border: 1px solid var(--lamp);
+  padding: 12px;
+  border-radius: 12px;
+  background: var(--raised);
+  border: 1px solid var(--line);
 }
 
 .update-card > div {
@@ -3115,16 +3250,29 @@ button.reaction-button:active:not(:disabled) svg {
 
 .update-card strong {
   font-size: 14px;
+  font-weight: 500;
 }
 
-.update-card span {
+.update-card details {
   color: var(--text-2);
   font-size: 12.5px;
 }
 
+.update-card summary { cursor: pointer; }
+.update-card p {
+  margin-top: 6px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 20vh;
+  overflow-y: auto;
+}
+
 .login-form .update-card button.primary {
   flex: none;
-  height: 38px;
+  height: 36px;
+  color: var(--text);
+  background: var(--raised-2);
+  font-weight: 500;
   padding: 0 16px;
   font-size: 13.5px;
 }
@@ -3206,7 +3354,7 @@ button.reaction-button:active:not(:disabled) svg {
 
 .titlebar {
   flex: none;
-  height: 34px;
+  height: 36px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -3241,7 +3389,7 @@ button.reaction-button:active:not(:disabled) svg {
 }
 
 .titlebar-btn {
-  width: 46px;
+  width: 44px;
   height: 100%;
   display: grid;
   place-items: center;
@@ -3254,6 +3402,7 @@ button.reaction-button:active:not(:disabled) svg {
   transition: background 0.15s, color 0.15s;
 }
 
+.titlebar-btn:focus-visible { outline-offset: -3px; }
 .titlebar-btn svg {
   width: 12px;
   height: 12px;

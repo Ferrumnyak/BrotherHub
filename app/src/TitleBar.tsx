@@ -37,7 +37,6 @@ export function TitleBar() {
           onClick={() => win.minimize().catch(() => {})}
           aria-label="Свернуть"
           title="Свернуть"
-          tabIndex={-1}
         >
           <svg viewBox="0 0 12 12" aria-hidden="true">
             <path d="M2 6.5h8" />
@@ -48,7 +47,6 @@ export function TitleBar() {
           onClick={() => win.toggleMaximize().catch(() => {})}
           aria-label={maximized ? "Вернуть размер" : "Развернуть"}
           title={maximized ? "Вернуть размер" : "Развернуть"}
-          tabIndex={-1}
         >
           {maximized ? (
             <svg viewBox="0 0 12 12" aria-hidden="true">
@@ -66,7 +64,6 @@ export function TitleBar() {
           onClick={() => win.close().catch(() => {})}
           aria-label="Закрыть"
           title="Закрыть"
-          tabIndex={-1}
         >
           <svg viewBox="0 0 12 12" aria-hidden="true">
             <path d="M2.5 2.5l7 7M9.5 2.5l-7 7" />

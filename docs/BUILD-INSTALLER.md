@@ -86,16 +86,18 @@ powershell -ExecutionPolicy Bypass -File scripts\updater-key.ps1
 файл. Закрытый ключ и пароль никому не отдавай и сохрани копию: без них
 установленные версии не смогут обновиться по кнопке.
 
-**Потерял пароль ключа.** Восстановить его нельзя. Удали
-`%USERPROFILE%\.tauri\brotherhub.key` и `brotherhub.key.pub`, снова запусти
-`scripts\updater-key.ps1`, закоммить новый `tauri.conf.json` и выпусти версию.
-Уже установленные версии со старым ключом обновление по кнопке не примут —
-им один раз нужно поставить новую версию вручную.
+**Если забыл пароль.** Проверь свой менеджер паролей и настройки машины,
+на которой собирали прошлый релиз. Файл `.key.pub` содержит только открытый
+ключ. Сохрани оба файла. Перед заменой ключа согласуй переход с владельцем
+проекта. При замене ключа старым клиентам с проверкой подписи потребуется
+разовая установка вручную.
 
 ### 3. Сборка
 
 Подними версию в `app/src-tauri/tauri.conf.json`, `app/package.json` и
-`Cargo.toml` (`[workspace.package]`), закоммить, затем:
+`Cargo.toml` (`[workspace.package]`). Обнови `Cargo.lock` и
+`app/package-lock.json`. Для APK подними отдельную версию в
+`app/src-tauri/tauri.android.conf.json`. Проверь тесты и собери релиз.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\release.ps1 -Notes "Что нового — одной строкой"
@@ -109,6 +111,8 @@ powershell -ExecutionPolicy Bypass -File scripts\release.ps1 -Notes "Что но
 | `BrotherHub-<версия>-setup.exe` | установщик |
 | `BrotherHub-<версия>-portable.zip` | без установки, для первого раза |
 | `BrotherHub-<версия>-portable.exe` | им обновляется portable-версия |
+| `BrotherHub-<версия Android>-android.apk` | Android ARM64 |
+| `BrotherHub-<версия Android>-android-armv7.apk` | Android ARMv7 |
 | `latest.json` | по нему приложения узнают о новой версии |
 
 Текст из `-Notes` друзья увидят рядом с кнопкой «Обновить».
@@ -127,18 +131,15 @@ scripts\release.ps1 -Only phone,tv  # оба APK
 
 ### 4. GitHub Releases
 
-1. Поставь метку версии и отправь всё на GitHub:
-
-   ```powershell
-   git tag v0.3.0
-   git push origin main --tags
-   ```
-
-2. На GitHub: **Releases** → **Draft a new release** → **Choose a tag** →
-   `v0.3.0`. Название — например, «BrotherHub 0.3.0».
-3. Перетащи в **Attach binaries** все четыре файла из таблицы выше.
-   Имена не меняй — на них ссылается `latest.json`.
-4. Оставь **Set as the latest release** включённым и нажми **Publish release**.
+1. Проверь состав коммита, отправь его в `main` и дождись проверок GitHub Actions.
+2. Открой **Releases** → **Draft a new release**. Укажи тег `v<версия ПК>`
+   на проверенном коммите, например `v0.6.1`.
+3. Приложи файлы из таблицы для выпущенных платформ. Сверь имена,
+   ссылки и SHA-256 в `latest.json`. При наличии сборки Mac следуй
+   [инструкции для macOS](MACOS.md).
+4. Выбери **Set as the latest release** и нажми **Publish release**.
+   Проверь `releases/latest/download/latest.json` и скачивание каждого файла.
+5. При изменении протокола проверь [обновление сервера](DEPLOY.md#обновление).
 
 Через несколько секунд у друзей с версией 0.3.0 и новее появится кнопка
 «Обновить до …» (в шапке зала и на экране входа, а в настройках — «Проверить
@@ -159,8 +160,8 @@ powershell -ExecutionPolicy Bypass -File scripts\portable.ps1
 
 Собирает папку `release\BrotherHub\` (BrotherHub.exe и THIRD-PARTY.md) и
 архив `release\BrotherHub-<версия>-portable.zip`. Распаковал — запустил
-`BrotherHub.exe`, ничего не устанавливая; плеер скачается при первом
-запуске, как и в установленной версии. Обновляется portable по той же кнопке:
+`BrotherHub.exe`, ничего не устанавливая. Плеер скачается при первом
+открытии кинозала. Обновляется portable по той же кнопке:
 приложение скачивает новый `BrotherHub.exe` и подменяет себя. Нужна Windows 10/11.
 
 ## Что делает установщик

@@ -1,9 +1,9 @@
 import {
   CSSProperties,
   FormEvent,
-  ReactElement,
   ReactNode,
   useEffect,
+  useReducer,
   useRef,
   useState,
 } from "react";
@@ -39,6 +39,7 @@ import { pageTitle, SITES, siteOf, videoLink, type Site } from "./browse";
 import { EMOJI_GROUPS, recentEmoji, rememberEmoji } from "./emoji";
 import { savedTheme, setTheme, THEMES, type ThemeId } from "./theme";
 import { IS_ANDROID, IS_MAC } from "./platform";
+import { MAX_PTT_DELAY_MS, normalizePttDelay, virtualKey } from "./hotkey";
 import { isTv } from "./tv";
 import { onRemoteMic, remoteMicActive, stopRemoteMic } from "./remoteMic";
 import { checkForUpdate, installUpdate, setBeforeUpdate, useAppVersion, useUpdate } from "./update";
@@ -48,7 +49,14 @@ import { RouletteWheel, SPIN_MS } from "./Roulette";
 import { STICKERS, StickerArt, stickerFromMessage, stickerMessage } from "./stickers";
 import { ReactionPicker, ReactionsLayer } from "./Reactions";
 import { setSoundsEnabled, sound, soundsEnabled } from "./sounds";
-import { keyName, listMicrophones, VoiceClient, type ScreenShare, type VoiceStatus } from "./voice";
+import { keyName, listMicrophones, listOutputs, SHARE_MODES, VoiceClient, type ScreenShare, type ShareMode, type VoiceStatus } from "./voice";
+import { clearRoomHistory, loadRoomMessages, MAX_LINES, saveRoomMessage } from "./chatHistory";
+import { countLabel, EMPTY_DRAFT, MAX_MESSAGE, updateThreads, type Draft, type Peer, type Threads } from "./chatSession";
+import { ChatTimeline } from "./ChatTimeline";
+import usePlayerSetup from "./PlayerSetup";
+import { Icon, type IconName } from "./Icon";
+import { RoomStage, VoicePrint } from "./RoomStage";
+import { avatarTint } from "./memberStatus";
 
 type VoiceMode = "open" | "ptt";
 
@@ -62,6 +70,7 @@ type ChatLine =
       name: string;
       text: string;
       mine: boolean;
+      at: number;
       /** Ответ на сообщение: кто и что написал. */
       reply?: ChatReply | null;
       /** Обратились ко мне: @имя или ответ на моё сообщение. */
@@ -79,18 +88,20 @@ type ChatLine =
 /** ТВ: сколько секунд пульт передаёт звук после нажатия кнопки микрофона. */
 const REMOTE_TALK_S = 15;
 
-// Цвета кружков участников и их имён в чате — по нику, чтобы у каждого был свой.
+// Пользователь может выбрать цвет инициала в своём профиле.
 const SEAT_COLORS = ["#6E4A3A", "#3F5260", "#4E5A3C", "#5B3F5C", "#6A5130", "#3E4E4A", "#5E3A40", "#46466A"];
-const NAME_COLORS = ["#E0A07C", "#8FB3C8", "#B7C48E", "#C79AC8", "#E3B871", "#93BDB4", "#D98E96", "#A9A9E0"];
-
-function colorIndex(name: string): number {
-  let h = 0;
-  for (const ch of name) h = (h * 31 + ch.codePointAt(0)!) >>> 0;
-  return h % SEAT_COLORS.length;
-}
 
 function initial(name: string): string {
-  return [...name.trim()][0]?.toUpperCase() ?? "?";
+  const words = name.trim().split(/\s+/);
+  const first = [...words[0]][0] ?? "?";
+  const last = words.length > 1 ? [...words[words.length - 1]][0] : "";
+  return (first + last).toUpperCase();
+}
+
+function Keycap({ code }: { code: number }) {
+  const name = keyName(code);
+  const short = name.replace("Боковая кнопка мыши ", "Боковая ").replace("Колёсико мыши", "Колёсико");
+  return <kbd title={name} aria-label={name}>{short}</kbd>;
 }
 
 /** «1 человек», «2 человека», «5 человек». */
@@ -286,13 +297,12 @@ async function pickVideoFile(): Promise<string | null> {
 export function ThemePicker() {
   const [theme, setThemeState] = useState<ThemeId>(savedTheme);
   return (
-    <div className="theme-picker" role="radiogroup" aria-label="Тема">
+    <div className="theme-picker" role="group" aria-label="Тема">
       {THEMES.map((t) => (
         <button
           key={t.id}
           type="button"
-          role="radio"
-          aria-checked={theme === t.id}
+          aria-pressed={theme === t.id}
           className={theme === t.id ? "theme-chip active" : "theme-chip"}
           onClick={() => {
             setTheme(t.id);
@@ -300,11 +310,7 @@ export function ThemePicker() {
           }}
           title={t.title}
         >
-          <span className="theme-swatch">
-            {t.swatch.map((c) => (
-              <i key={c} style={{ background: c }} />
-            ))}
-          </span>
+          <span className="theme-swatch" aria-hidden="true" style={{ background: t.swatch[1] }} />
           {t.title}
         </button>
       ))}
@@ -452,8 +458,10 @@ function UpdatePill() {
       className="ghost update-pill"
       disabled={u.installing !== undefined}
       onClick={installUpdate}
-      title={u.error ?? u.available.notes ?? "Скачать и поставить новую версию — приложение перезапустится"}
+      aria-label={updateLabel(u.installing, u.available.version)}
+      title={u.error ?? `Обновить до ${u.available.version} и перезапустить BrotherHub`}
     >
+      <Icon name="download" size={18} />
       {updateLabel(u.installing, u.available.version)}
     </button>
   );
@@ -467,7 +475,12 @@ function UpdateCard() {
     <div className="update-card">
       <div>
         <strong>Вышла версия {u.available.version}</strong>
-        <span>{u.error ?? u.available.notes ?? "Обновится и перезапустится само"}</span>
+        {u.available.notes && (
+          <details>
+            <summary>Что нового</summary>
+            <p>{u.available.notes}</p>
+          </details>
+        )}
       </div>
       <button
         type="button"
@@ -570,21 +583,18 @@ function SitePicker({ onPick, isHost }: { onPick: (site: Site) => void; isHost: 
   );
 }
 
-/** Левая половина экрана входа: экран, свет лампы и ряд кресел. */
-export function LoginArt() {
+function LoginArt() {
   return (
-    <div className="login-art" aria-hidden="true">
-      <div className="lamp" />
-      <div className="screen" />
-      <div className="seats">
-        {SEAT_COLORS.slice(0, 6).map((c, i) => (
-          <span key={i} style={{ background: i === 2 || i === 3 ? c : undefined }} />
-        ))}
-      </div>
+    <div className="login-art">
       <div className="login-brand">
-        <img className="login-logo" src="/logo.svg" alt="" />
         <span className="wordmark">BrotherHub</span>
-        <p>Кинозал для своих: один фильм, одна пауза, общий голосовой чат.</p>
+        <p>Голосовые комнаты для друзей</p>
+        <VoicePrint />
+        <div className="login-features">
+          <span><Icon name="cast" size={18} />Показ экрана</span>
+          <span><Icon name="chat" size={18} />Сообщения</span>
+          <span><Icon name="film" size={18} />Кинозал</span>
+        </div>
       </div>
     </div>
   );
@@ -597,6 +607,7 @@ export default function App() {
   const [password, setPassword] = useState(() => load("password", ""));
   const [connecting, setConnecting] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
+  const [showMic, setShowMic] = useState(false);
   const [showServer, setShowServer] = useState(false);
   const [showThemes, setShowThemes] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
@@ -617,11 +628,20 @@ export default function App() {
     }
   }, [player.running]);
   const [lines, setLines] = useState<ChatLine[]>([]);
-  const linesRef = useRef(lines);
-  linesRef.current = lines;
-  const [draft, setDraft] = useState("");
-  // Ответ на сообщение, который сейчас пишем.
-  const [replyTo, setReplyTo] = useState<ChatReply | null>(null);
+  const [directLines, setDirectLines] = useState<Record<number, ChatLine[]>>({});
+  const [recipient, setRecipient] = useState<MemberId | null>(null);
+  const [threads, dispatchThread] = useReducer(updateThreads, new Map() as Threads);
+  const currentDraft = threads.get(recipient)?.draft ?? EMPTY_DRAFT;
+  const { text: draft, reply: replyTo } = currentDraft;
+  const sending = useRef(new WeakSet<Draft>());
+  const setDraft = (text: string) => dispatchThread({ type: "edit", peer: recipient, patch: { text } });
+  const setReplyTo = (reply: ChatReply | null) => dispatchThread({ type: "edit", peer: recipient, patch: { reply } });
+  const thread = recipient === null ? lines : directLines[recipient] ?? [];
+  const linesRef = useRef(thread);
+  linesRef.current = thread;
+  const [rememberChat, setRememberChat] = useState(() => load("rememberChat", "0") === "1");
+  const chatKey = useRef("");
+  const [cinema, setCinema] = useState(false);
   // Кто печатает: id → до какого времени показывать.
   const [typing, setTyping] = useState<Map<MemberId, number>>(new Map());
   const typingSentRef = useRef(0);
@@ -649,6 +669,13 @@ export default function App() {
   // Трансляция экрана: чужая, которую показываем, и показываю ли я свою.
   const [screenShare, setScreenShare] = useState<ScreenShare | null>(null);
   const [sharing, setSharing] = useState(false);
+  const [offer, setOffer] = useState<string | null>(null);
+  const [watching, setWatching] = useState(false);
+  const [shareMode, setShareMode] = useState<ShareMode>(() => {
+    const saved = load("shareMode", "");
+    return saved === "economy" || saved === "high" ? saved : "standard";
+  });
+  const [shareVolume, setShareVolume] = useState(() => Number(load("shareVolume", "1")));
   /** Открыто окно выбора, что показывать. */
   const [picking, setPicking] = useState(false);
   // Выбор видео на площадках: плитки площадок или открытый сайт.
@@ -689,7 +716,9 @@ export default function App() {
   /** Раздел смайликов: -1 — недавние. */
   const [emojiGroup, setEmojiGroup] = useState(0);
   const [stickersOpen, setStickersOpen] = useState(false);
-  const draftRef = useRef<HTMLInputElement>(null);
+  const draftRef = useRef<HTMLTextAreaElement>(null);
+  const [mentionIndex, setMentionIndex] = useState<number | null>(0);
+  const [caretPosition, setCaretPosition] = useState<number | null>(null);
   const [info, setInfo] = useState<PlaybackInfo | null>(null);
   const [scrub, setScrub] = useState<number | null>(null);
   const [tracks, setTracks] = useState<Track[]>([]);
@@ -706,7 +735,10 @@ export default function App() {
   const [voiceMode, setVoiceMode] = useState<VoiceMode>(() =>
     !IS_ANDROID && load("voiceMode", "open") === "ptt" ? "ptt" : "open",
   );
-  const [micOn, setMicOn] = useState(true);
+  const [joinMuted, setJoinMuted] = useState(() => load("joinMuted", "0") === "1");
+  const [micOn, setMicOn] = useState(!joinMuted);
+  const [micError, setMicError] = useState<string | null>(null);
+  const [network, setNetwork] = useState<"ok" | "weak" | "reconnecting">("ok");
   const [sounds, setSounds] = useState(soundsEnabled);
   const [closeToTray, setCloseToTray] = useState(() => load("closeToTray", "0") === "1");
   useEffect(() => {
@@ -725,6 +757,12 @@ export default function App() {
       unlisten?.();
     };
   }, []);
+  const [threshold, setThreshold] = useState(() => {
+    const value = Number(load("micThreshold", "0"));
+    return [-55, -45, -35].includes(value) ? value : 0;
+  });
+  const [outputs, setOutputs] = useState<MediaDeviceInfo[]>([]);
+  const [outputId, setOutputId] = useState(() => load("voiceOutput", ""));
   const [noise, setNoise] = useState<"standard" | "strong">(() =>
     load("noise", "strong") === "standard" ? "standard" : "strong",
   );
@@ -735,17 +773,50 @@ export default function App() {
     const v = Number(load("pttKey", ""));
     return v > 0 ? v : null;
   });
-  const [pttPressed, setPttPressed] = useState(false);
-  const [capturing, setCapturing] = useState(false);
+  const [pttDelayMs, setPttDelayMs] = useState(() => normalizePttDelay(Number(load("pttDelayMs", "0"))));
+  // Передача может продолжаться и после отпускания кнопки.
+  const [pttActive, setPttActive] = useState(false);
   // Клавиша «вкл/выкл микрофон» для режима «всегда включён».
   const [muteKey, setMuteKey] = useState<number | null>(() => {
     const v = Number(load("muteKey", ""));
     return load("muteKey", "") !== "" && Number.isFinite(v) ? v : null;
   });
-  const [capturingMute, setCapturingMute] = useState(false);
-  const capturingMuteRef = useRef(false);
-  capturingMuteRef.current = capturingMute;
+  const [capture, setCapture] = useState<VoiceMode | null>(null);
+  const captureRef = useRef(capture);
+  captureRef.current = capture;
   const [voiceSettings, setVoiceSettings] = useState(false);
+  const [settingsPage, setSettingsPage] = useState<"voice" | "app">("voice");
+  const settingsOpener = useRef<HTMLElement | null>(null);
+  const restoreChat = useRef(true);
+  const memberOpener = useRef<HTMLElement | null>(null);
+  const chatToggle = useRef<HTMLButtonElement>(null);
+  const settingsPane = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    settingsPane.current?.scrollTo(0, 0);
+  }, [settingsPage]);
+
+  function showAudioSettings() {
+    if (!chatOpen || !voiceSettings) {
+      settingsOpener.current = document.activeElement as HTMLElement | null;
+      restoreChat.current = chatOpen;
+    }
+    setSettingsPage("voice");
+    setVoiceSettings(true);
+    setChatOpen(true);
+    requestAnimationFrame(() => settingsPane.current?.querySelector<HTMLElement>(".settings-nav button")?.focus());
+  }
+
+  function closeSettings() {
+    setVoiceSettings(false);
+    setChatOpen(restoreChat.current);
+    requestAnimationFrame(() => settingsOpener.current?.focus({ preventScroll: true }));
+  }
+
+  function closeChat() {
+    setChatOpen(false);
+    requestAnimationFrame(() => chatToggle.current?.focus({ preventScroll: true }));
+  }
   const [mics, setMics] = useState<MediaDeviceInfo[]>([]);
   const [micDevice, setMicDevice] = useState(() => load("micDevice", ""));
   const [volumes, setVolumes] = useState<Record<string, number>>(() => {
@@ -763,6 +834,12 @@ export default function App() {
         setVoiceError(err ?? null);
       },
       onSpeakers: setSpeakers,
+      onOffer: (id, watch) => { setOffer(id); setWatching(watch); },
+      onNetwork: setNetwork,
+      onMicError: (message) => {
+        setMicError(message);
+        if (message) setMicOn(false);
+      },
       onError: (message) => setVoiceError(message),
       onScreenShare: setScreenShare,
       onLocalScreenShare: setSharing,
@@ -776,7 +853,6 @@ export default function App() {
   const membersRef = useRef<Member[]>([]);
   membersRef.current = members;
   const keyRef = useRef(0);
-  const chatEndRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLDivElement>(null);
   // «СДВГ-режим»: сбоку от фильма без звука крутится второй ролик
   // (Subway Surfers, мыло, ковры…). У каждого свой, друзьям не уходит.
@@ -792,13 +868,13 @@ export default function App() {
   isHostRef.current = isHost;
 
   const addSystem = (text: string, icon: EventIcon, media?: string) =>
-    setLines((l) => [...l, { key: ++keyRef.current, kind: "system", text, icon, media }]);
+    setLines((l) => [...l.slice(1 - MAX_LINES), { key: ++keyRef.current, kind: "system", text, icon, media }]);
 
   // Подписка на события от Rust-части приложения.
   useEffect(() => {
     const nextKey = () => ++keyRef.current;
     const system = (text: string, icon: EventIcon, media?: string) =>
-      setLines((l) => [...l, { key: nextKey(), kind: "system", text, icon, media }]);
+      setLines((l) => [...l.slice(1 - MAX_LINES), { key: nextKey(), kind: "system", text, icon, media }]);
     const nameOf = (id: MemberId) =>
       membersRef.current.find((m) => m.id === id)?.name ?? "кто-то";
 
@@ -817,6 +893,29 @@ export default function App() {
             msg.roulette ? { at: Date.now() + msg.roulette.seconds * 1000, by: msg.roulette.by } : null,
           );
           setReconnecting(false);
+          const historyKey = JSON.stringify([load("server", ""), msg.room, load("name", "")]);
+          const fresh = !msg.resumed || chatKey.current !== historyKey;
+          if (fresh) {
+            chatKey.current = historyKey;
+            setRecipient(null);
+            dispatchThread({ type: "reset" });
+            setDirectLines({});
+            setCinema(false);
+            if (!isTv() && window.innerWidth < NARROW_WIDTH) setChatOpen(false);
+            setSideTab("chat");
+            setVoiceSettings(false);
+            setMicOn(load("joinMuted", "0") !== "1" && !isTv());
+            setTyping(new Map());
+            const previous = load("rememberChat", "0") === "1" ? loadRoomMessages(historyKey) : [];
+            setLines(previous.map((m) => ({ ...m, kind: "chat", key: nextKey() })));
+          } else {
+            // За время обрыва связи участник мог выйти без события member_left у нас.
+            const present = new Set(msg.members.map((m) => m.id));
+            dispatchThread({ type: "resume", members: present });
+            setDirectLines((chats) => Object.fromEntries(
+              Object.entries(chats).filter(([id]) => present.has(Number(id))),
+            ));
+          }
           if (msg.resumed) {
             // Вернулись на своё место: чат и голос оставляем как были.
             system("Связь восстановлена", "enter");
@@ -824,23 +923,30 @@ export default function App() {
             break;
           }
           setVoiceAccess(msg.voice);
-          setLines([]);
-          system(`Ты в зале «${msg.room}»`, "enter");
-          if (msg.host === msg.you) system("Пульт у тебя: выбирай, что смотрим", "host");
+          system(`Ты в комнате «${msg.room}»`, "enter");
           break;
         }
+        case "voice_access":
+          setVoiceAccess(msg.voice);
+          break;
         case "member_status":
           setMembers((m) => m.map((x) => (x.id === msg.id ? { ...x, online: msg.online } : x)));
           break;
         case "member_joined":
           setMembers((m) => [...m, msg.member]);
-          system(`${msg.member.name} зашёл в зал`, "enter");
+          system(`${msg.member.name} теперь в комнате`, "enter");
           sound.join();
           break;
         case "member_left":
+          setDirectLines((chats) => {
+            const next = { ...chats };
+            delete next[msg.id];
+            return next;
+          });
+          dispatchThread({ type: "left", peer: msg.id });
           sound.leave();
           system(
-            msg.kicked ? `${nameOf(msg.id)} делал -вайб, поэтому вышел` : `${nameOf(msg.id)} вышел`,
+            msg.kicked ? `Из комнаты исключили ${nameOf(msg.id)}` : `${nameOf(msg.id)} покидает комнату`,
             "leave",
           );
           setMembers((m) => m.filter((x) => x.id !== msg.id));
@@ -849,7 +955,7 @@ export default function App() {
           invoke("disconnect");
           setVoiceAccess(null);
           setJoinedRoom(null);
-          setError(`${msg.by} выгнал тебя из зала`);
+          setError(`${msg.by} исключил тебя из комнаты`);
           break;
         case "host_changed":
           setHost(msg.host);
@@ -860,26 +966,27 @@ export default function App() {
             "host",
           );
           break;
+        case "direct":
         case "chat": {
           const mine = msg.from === meRef.current;
+          const peer = msg.type === "direct" ? (mine ? msg.to : msg.from) : null;
+          if (msg.type === "direct" && !mine && msg.to !== meRef.current) break;
           const myName = membersRef.current.find((m) => m.id === meRef.current)?.name ?? "";
           const mention =
             !mine &&
             myName !== "" &&
             (msg.text.toLowerCase().includes(`@${myName.toLowerCase()}`) ||
               msg.reply?.name === myName);
-          setLines((l) => [
-            ...l,
-            {
-              key: nextKey(),
-              kind: "chat",
-              name: msg.name,
-              text: msg.text,
-              mine,
-              reply: msg.reply ?? null,
-              mention,
-            },
-          ]);
+          const data = { at: Date.now(), name: msg.name, text: msg.text, mine, reply: msg.reply ?? null };
+          const line: ChatLine = { ...data, key: nextKey(), kind: "chat", mention };
+          if (!mine) dispatchThread({ type: "incoming", peer });
+          if (peer !== null) {
+            setDirectLines((chats) => ({ ...chats, [peer]: [...(chats[peer] ?? []).slice(1 - MAX_LINES), line] }));
+            if (!mine) sound.mention();
+            break;
+          }
+          setLines((l) => [...l.slice(1 - MAX_LINES), line]);
+          if (load("rememberChat", "0") === "1") saveRoomMessage(chatKey.current, data);
           setTyping((t) => {
             if (!t.has(msg.from)) return t;
             const next = new Map(t);
@@ -1002,18 +1109,8 @@ export default function App() {
     listen<ServerMsg>("server-message", (e) => onMessage(e.payload)).then(keep);
     listen<PlayerStatus>("player-status", (e) => setPlayer(e.payload)).then(keep);
     listen<string>("player-error", (e) => setError(e.payload)).then(keep);
-    listen<boolean>("ptt", (e) => setPttPressed(e.payload)).then(keep);
-    listen<number>("ptt-captured", (e) => {
-      if (capturingMuteRef.current) {
-        setMuteKey(e.payload);
-        save("muteKey", String(e.payload));
-        setCapturingMute(false);
-        return;
-      }
-      setPttKey(e.payload);
-      save("pttKey", String(e.payload));
-      setCapturing(false);
-    }).then(keep);
+    listen<boolean>("ptt", (e) => setPttActive(e.payload)).then(keep);
+    listen<number>("ptt-captured", (e) => acceptKey(e.payload)).then(keep);
     listen("mute-toggle", () => setMicOn((on) => !on)).then(keep);
     listen<Track[]>("player-tracks", (e) => setTracks(e.payload)).then(keep);
     listen<Cover | null>("player-cover", (e) => setCover(e.payload)).then(keep);
@@ -1034,13 +1131,14 @@ export default function App() {
     };
   }, []);
 
-  // Новое сообщение — листаем вниз только сам чат. scrollIntoView листал бы
-  // и всю страницу: на телефоне она прокручивается, и ссылка с видео
-  // каждый раз уезжали за верх экрана.
   useEffect(() => {
-    const list = chatEndRef.current?.parentElement;
-    if (list) list.scrollTo({ top: list.scrollHeight, behavior: "smooth" });
-  }, [lines]);
+    if (joinedRoom) return;
+    chatKey.current = "";
+    setLines([]);
+    setDirectLines({});
+    setRecipient(null);
+    dispatchThread({ type: "reset" });
+  }, [joinedRoom]);
 
   async function run(action: () => Promise<unknown>) {
     try {
@@ -1052,6 +1150,7 @@ export default function App() {
 
   async function handleConnect(e: FormEvent) {
     e.preventDefault();
+    if (capture) return;
     await connectTo(server, room);
   }
 
@@ -1106,6 +1205,28 @@ export default function App() {
     }
   }
 
+  function openThread(id: MemberId | null) {
+    setMentionIndex(0);
+    setCaretPosition(null);
+    if (recipient !== id) {
+      setStickersOpen(false);
+      setEmojiOpen(false);
+    }
+    setRecipient(id);
+    setVoiceSettings(false);
+    setSideTab("chat");
+    setChatOpen(true);
+    if (!IS_ANDROID) requestAnimationFrame(() => draftRef.current?.focus({ preventScroll: true }));
+  }
+
+  const recipientMember = members.find((m) => m.id === recipient);
+  const unavailable = recipient !== null && (!recipientMember?.online || !recipientMember.direct);
+  const sendText = (text: string, reply?: ChatReply | null) => {
+    if (recipient === null) return send({ type: "chat", text, reply });
+    if (unavailable || reconnecting) return Promise.reject("Собеседник недоступен");
+    return send({ type: "direct", to: recipient, text, reply });
+  };
+
   async function handleLeave() {
     if (fullscreen) await applyFullscreen(false);
     setVoiceAccess(null);
@@ -1119,20 +1240,27 @@ export default function App() {
   async function handleSend(e: FormEvent) {
     e.preventDefault();
     const text = draft.trim();
-    if (!text) return;
-    const reply = replyTo;
-    setDraft("");
-    setReplyTo(null);
+    if (!text || unavailable || reconnecting || sending.current.has(currentDraft)) return;
+    sending.current.add(currentDraft);
     setEmojiOpen(false);
     typingSentRef.current = 0;
-    await run(() => send({ type: "chat", text, reply }));
+    try {
+      await sendText(text, replyTo);
+      dispatchThread({ type: "sent", peer: recipient, draft: currentDraft });
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      sending.current.delete(currentDraft);
+    }
   }
 
   /** Пишу сообщение — раз в 3 секунды сообщаем остальным «печатает». */
-  function onDraftChange(value: string) {
+  function onDraftChange(value: string, caret: number) {
+    setMentionIndex(0);
+    setCaretPosition(caret);
     setDraft(value);
     const now = Date.now();
-    if (value.trim() && now - typingSentRef.current > 3000) {
+    if (recipient === null && value.trim() && now - typingSentRef.current > 3000) {
       typingSentRef.current = now;
       send({ type: "typing" }).catch(() => {});
     }
@@ -1147,25 +1275,27 @@ export default function App() {
     requestAnimationFrame(() => draftRef.current?.focus());
   }
 
-  // Упоминание: пишешь «@» — список людей, Tab или клик вставляет имя.
+  // Проверяем слово именно у курсора, в том числе при правке в середине сообщения.
   const mentionQuery = (() => {
-    const input = draftRef.current;
-    const caret = input?.selectionStart ?? draft.length;
+    const caret = caretPosition ?? draft.length;
     const m = /(^|\s)@([^\s@]*)$/.exec(draft.slice(0, caret));
     return m ? m[2].toLowerCase() : null;
   })();
   const mentionOptions =
-    mentionQuery === null
+    mentionQuery === null || recipient !== null || mentionIndex === null
       ? []
       : members
           .filter((m) => m.id !== me && m.name.toLowerCase().startsWith(mentionQuery))
           .slice(0, 6);
+  const selectedMention = mentionIndex !== null && mentionIndex < mentionOptions.length ? mentionIndex : 0;
 
   function insertMention(name: string) {
     const input = draftRef.current;
     const caret = input?.selectionStart ?? draft.length;
-    const before = draft.slice(0, caret).replace(/@([^\s@]*)$/, `@${name} `);
+    const before = draft.slice(0, caret).replace(/@([^\s@]*)$/, () => `@${name} `);
     const next = before + draft.slice(caret);
+    if (next.length > MAX_MESSAGE) return;
+    setCaretPosition(before.length);
     setDraft(next);
     requestAnimationFrame(() => {
       input?.focus();
@@ -1195,7 +1325,7 @@ export default function App() {
     };
     window.addEventListener("bh-reply", onReply);
     return () => window.removeEventListener("bh-reply", onReply);
-  }, []);
+  }, [recipient]);
 
   // Статус и аватарка — всем в зале.
   function changeProfile(status: string | null, avatar: string | null) {
@@ -1281,7 +1411,7 @@ export default function App() {
   async function copyInvite() {
     const params = new URLSearchParams({ room: joinedRoom ?? "" });
     if (server !== DEFAULT_SERVER) params.set("server", server);
-    const text = `Заходи смотреть в BrotherHub, комната «${joinedRoom}»: ${INVITE_PAGE}?${params}`;
+    const text = `Присоединяйся к комнате «${joinedRoom}» в BrotherHub — ${INVITE_PAGE}?${params}`;
     try {
       await navigator.clipboard.writeText(text);
       setInvited(true);
@@ -1306,11 +1436,14 @@ export default function App() {
   }
 
   function insertEmoji(emoji: string) {
-    setRecent(rememberEmoji(emoji));
     const input = draftRef.current;
     const at = input?.selectionStart ?? draft.length;
     const end = input?.selectionEnd ?? at;
-    setDraft((d) => d.slice(0, at) + emoji + d.slice(end));
+    const next = draft.slice(0, at) + emoji + draft.slice(end);
+    if (next.length > MAX_MESSAGE) return;
+    setRecent(rememberEmoji(emoji));
+    setCaretPosition(at + emoji.length);
+    setDraft(next);
     requestAnimationFrame(() => {
       input?.focus();
       const pos = at + emoji.length;
@@ -1413,10 +1546,49 @@ export default function App() {
     else if (key === "exit-fullscreen") {
       if (fullscreenRef.current) applyFullscreen(false);
       else if (miniRef.current) applyMini(false);
-    } else if (key === "toggle-chat" && !miniRef.current) setChatOpen((open) => !open);
+    } else if (key === "toggle-chat" && !miniRef.current) {
+      if (chatOpen && !voiceSettings) closeChat();
+      else openThread(recipient);
+    }
   };
   const onKeyRef = useRef(onKey);
   onKeyRef.current = onKey;
+
+  function acceptKey(code: number) {
+    const mode = captureRef.current;
+    if (!mode) return;
+    captureRef.current = null;
+    if (mode === "open") setMuteKey(code);
+    else setPttKey(code);
+    save(mode === "open" ? "muteKey" : "pttKey", String(code));
+    setCapture(null);
+  }
+
+  // Назначение не зависит от фонового обработчика клавиатуры Windows.
+  // Пробел/Enter не должны повторно нажать кнопку, F — открыть плеер.
+  useEffect(() => {
+    if (IS_ANDROID) return;
+    const onDown = (e: KeyboardEvent) => {
+      const code = virtualKey(e);
+      if (captureRef.current) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        if (!e.repeat && code !== null) acceptKey(code);
+        return;
+      }
+      if (!joinedRoom) return;
+      const bound = voiceMode === "ptt" ? pttKey : muteKey;
+      if (!code || code !== bound) return;
+      const field = e.target as HTMLElement | null;
+      if (field?.matches("input,textarea,select,[contenteditable=true]")) return;
+      if (["Space", "Enter", "NumpadEnter", "Tab", "KeyF", "ArrowLeft", "ArrowRight", "Escape"].includes(e.code)) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+      }
+    };
+    window.addEventListener("keydown", onDown, true);
+    return () => window.removeEventListener("keydown", onDown, true);
+  }, [joinedRoom, voiceMode, pttKey, muteKey]);
 
   // Те же клавиши, когда фокус в интерфейсе (а не в окне видео).
   useEffect(() => {
@@ -1425,6 +1597,15 @@ export default function App() {
       const target = e.target as HTMLElement | null;
       const typing = target?.tagName === "INPUT" || target?.tagName === "TEXTAREA";
       const onButton = target?.tagName === "BUTTON";
+      // blockBrowserMenu уже отменил действие браузера для Ctrl+J в сборке Windows.
+      // Переключаем панель один раз, даже если сочетание удерживают.
+      if (e.ctrlKey && e.code === "KeyJ" && !e.altKey && !e.shiftKey && !mini) {
+        e.preventDefault();
+        if (!e.repeat) onKeyRef.current("toggle-chat");
+        return;
+      }
+      if (e.defaultPrevented) return;
+      if (!playback?.media && !fullscreen && !mini) return;
       if (e.code === "Space" && !typing && !onButton) {
         e.preventDefault();
         control({ type: "toggle_pause" }).catch((err) => setError(String(err)));
@@ -1434,7 +1615,7 @@ export default function App() {
         control({ type: "seek_by", delta }).catch((err) => setError(String(err)));
       } else if (e.key === "Escape") {
         onKeyRef.current("exit-fullscreen");
-      } else if (e.key === "Tab" && !typing) {
+      } else if (e.key === "Tab" && target === document.body && !e.shiftKey) {
         e.preventDefault();
         onKeyRef.current("toggle-chat");
       } else if (e.code === "KeyF" && !typing && !e.ctrlKey && !e.altKey) {
@@ -1443,7 +1624,7 @@ export default function App() {
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [joinedRoom]);
+  }, [joinedRoom, !!playback?.media, fullscreen, mini]);
 
   // В полном экране и в мини-окне панель плеера лежит поверх видео и
   // прячется, если мышь не двигается (в мини-окне — и когда мышь ушла с окна).
@@ -1548,10 +1729,10 @@ export default function App() {
     send({
       type: "voice_state",
       in_voice: inVoice,
-      mic: inVoice && !deafened && (voiceMode === "ptt" || micOn),
+      mic: inVoice && !deafened && !micError && (voiceMode === "ptt" || micOn),
       deaf: inVoice && deafened,
     }).catch(() => {});
-  }, [joinedRoom, voiceStatus, micOn, deafened, voiceMode]);
+  }, [joinedRoom, voiceStatus, micOn, deafened, voiceMode, micError]);
 
   // Автозапуск: ведущий запускает новое видео, когда оно открылось у всех
   // в зале (но ждёт не дольше AUTOPLAY_WAIT_MS).
@@ -1647,13 +1828,13 @@ export default function App() {
   }, []);
 
   // Окно сузили — чат прячется сам, чтобы видео не стало крошечным.
-  // Обратно его можно открыть кнопкой или Tab.
+  // Обратно его можно открыть кнопкой или Ctrl+J.
   useEffect(() => {
     if (!joinedRoom) return;
     let wasNarrow = window.innerWidth < NARROW_WIDTH;
     const onResize = () => {
       const narrow = window.innerWidth < NARROW_WIDTH;
-      if (narrow && !wasNarrow && !miniRef.current) setChatOpen(false);
+      if (!isTv() && narrow && !wasNarrow && !miniRef.current) setChatOpen(false);
       wasNarrow = narrow;
     };
     window.addEventListener("resize", onResize);
@@ -1691,7 +1872,7 @@ export default function App() {
     setPicking(true);
     await invoke("set_video_rect", { rect: null }).catch(() => {});
     try {
-      await voice.startScreenShare();
+      await voice.startScreenShare(shareMode);
     } finally {
       setPicking(false);
     }
@@ -1712,12 +1893,15 @@ export default function App() {
     if (memberMenu === null) return;
     const close = (e: MouseEvent) => {
       const target = e.target as HTMLElement;
-      if (!target.closest(".member-menu") && !target.closest(".hall li.clickable")) {
+      if (!target.closest(".member-menu") && !target.closest(".hall li.clickable, .voice-person, .my-profile")) {
         setMemberMenu(null);
       }
     };
     const esc = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setMemberMenu(null);
+      if (e.key === "Escape") {
+        setMemberMenu(null);
+        memberOpener.current?.focus({ preventScroll: true });
+      }
     };
     window.addEventListener("mousedown", close);
     window.addEventListener("keydown", esc);
@@ -1733,7 +1917,10 @@ export default function App() {
       return;
     }
     const r = row.getBoundingClientRect();
-    setMemberMenu({ id: m.id, top: r.top, bottom: r.bottom, left: r.left, width: r.width });
+    memberOpener.current = row;
+    const width = Math.min(window.innerWidth - 16, Math.max(Math.min(r.width, 320), m.id === me ? 280 : 240));
+    const left = Math.max(8, Math.min(r.left, window.innerWidth - width - 8));
+    setMemberMenu({ id: m.id, top: r.top, bottom: r.bottom, left, width });
   }
 
   // ----- Голос -----
@@ -1756,11 +1943,12 @@ export default function App() {
   // Передаём ли свой голос.
   useEffect(() => {
     if (voiceStatus !== "connected") return;
-    const talking = voiceMode === "open" ? micOn : pttPressed;
+    const talking = voiceMode === "open" ? micOn : pttActive;
     voice.setMic(talking && !deafened);
-  }, [voiceStatus, voiceMode, micOn, pttPressed, deafened, voice]);
+  }, [voiceStatus, voiceMode, micOn, pttActive, deafened, voice]);
 
   useEffect(() => voice.setDeafened(deafened), [deafened, voice]);
+  useEffect(() => voice.setShareVolume(shareVolume), [shareVolume, voice]);
 
   // Громкость каждого участника (запоминается по нику).
   useEffect(() => {
@@ -1813,8 +2001,20 @@ export default function App() {
 
   // Шумоподавление — при каждом подключении к голосу и при смене в настройках.
   useEffect(() => {
-    if (voiceStatus === "connected") voice.setNoise(noise);
-  }, [noise, voiceStatus, voice]);
+    if (voiceStatus === "connected") voice.setNoise(noise,
+      voiceMode === "open" && !IS_ANDROID && threshold ? threshold : null);
+  }, [noise, threshold, voiceMode, voiceStatus, voice]);
+
+  useEffect(() => {
+    if (voiceStatus !== "connected" || IS_ANDROID || !("setSinkId" in HTMLMediaElement.prototype)) return;
+    let active = true;
+    voice.switchOutput(outputId).then((ok) => {
+      if (!active) return;
+      if (!ok && outputId) setOutputId("");
+      save("voiceOutput", ok ? outputId : "");
+    });
+    return () => {active = false;};
+  }, [voiceStatus, outputId, voice]);
 
   useEffect(() => {
     const connected = voiceStatus === "connected" && voiceMode === "open";
@@ -1902,30 +2102,63 @@ export default function App() {
     };
   });
 
+  // Изменение задержки не сбрасывает зажатую кнопку.
+  useEffect(() => {
+    if (IS_ANDROID) return;
+    invoke("ptt_set_delay", { ms: pttDelayMs }).catch((e) => setError(String(e)));
+  }, [pttDelayMs]);
+
   // Глобальная кнопка «нажми и говори» работает, только пока мы в комнате.
   useEffect(() => {
-    const active = joinedRoom !== null && voiceMode === "ptt" && pttKey !== null;
-    invoke("ptt_set_key", { key: active ? pttKey : null }).catch(() => {});
-    if (!active) setPttPressed(false);
-  }, [joinedRoom, voiceMode, pttKey]);
+    if (IS_ANDROID) return;
+    const active = joinedRoom !== null && !deafened && !capture && voiceMode === "ptt" && pttKey !== null;
+    setPttActive(false);
+    invoke("ptt_set_key", { key: active ? pttKey : null }).catch((e) => setError(String(e)));
+  }, [joinedRoom, voiceMode, pttKey, capture, deafened]);
 
   useEffect(() => {
-    invoke("ptt_capture", { enabled: capturing || capturingMute }).catch(() => {});
-  }, [capturing, capturingMute]);
+    if (IS_ANDROID) return;
+    const enabled = !!capture && capture === voiceMode && (!joinedRoom || (chatOpen && voiceSettings));
+    if (!enabled) setCapture(null);
+    invoke("ptt_capture", { enabled }).catch((e) => setError(String(e)));
+  }, [capture, joinedRoom, chatOpen, voiceSettings, voiceMode]);
 
   // Клавиша «вкл/выкл микрофон» — тоже глобальная, тоже только в комнате.
   useEffect(() => {
-    const active = joinedRoom !== null && voiceMode === "open" && muteKey !== null;
-    invoke("mute_set_key", { key: active ? muteKey : null }).catch(() => {});
-  }, [joinedRoom, voiceMode, muteKey]);
+    if (IS_ANDROID) return;
+    const active = joinedRoom !== null && !capture && voiceMode === "open" && muteKey !== null;
+    invoke("mute_set_key", { key: active ? muteKey : null }).catch((e) => setError(String(e)));
+  }, [joinedRoom, voiceMode, muteKey, capture]);
 
   useEffect(() => {
-    if (voiceSettings) listMicrophones().then(setMics);
+    if (!voiceSettings) return;
+    let active = true;
+    const refresh = async () => {
+      const inputs = await listMicrophones();
+      if (active) setMics(inputs);
+      if (!IS_ANDROID) {
+        const devices = await listOutputs();
+        if (active) setOutputs(devices);
+      }
+    };
+    void refresh();
+    navigator.mediaDevices?.addEventListener("devicechange", refresh);
+    return () => {
+      active = false;
+      navigator.mediaDevices?.removeEventListener("devicechange", refresh);
+    };
   }, [voiceSettings]);
 
   function changeVoiceMode(mode: VoiceMode) {
+    setCapture(null);
     setVoiceMode(mode);
     save("voiceMode", mode);
+  }
+
+  function changePttDelay(ms: number) {
+    const value = normalizePttDelay(ms);
+    setPttDelayMs(value);
+    save("pttDelayMs", String(value));
   }
 
   function changeMic(deviceId: string) {
@@ -2051,6 +2284,7 @@ export default function App() {
       player.running &&
       el !== null &&
       !screenShare &&
+      !watching &&
       !sharing &&
       !picking &&
       browsing === null &&
@@ -2129,7 +2363,7 @@ export default function App() {
       invoke("set_video_rect", { rect: null }).catch(() => {});
       invoke("set_side_rect", { rect: null }).catch(() => {});
     };
-  }, [joinedRoom, player.running, chatOpen, fullscreen, mini, screenShare, sharing, picking, browsing, cover, playback?.media, adhd]);
+  }, [joinedRoom, player.running, chatOpen, fullscreen, mini, screenShare, watching, sharing, picking, browsing, cover, playback?.media, adhd]);
 
   // Вернулись из трея с открытым «Обзором» — показать сайт обратно.
   useEffect(() => {
@@ -2531,6 +2765,88 @@ export default function App() {
     };
   }, []);
 
+  const cinemaOpen = !!joinedRoom && (cinema || !!playback?.media || !!browsing || sideTab !== "chat" || isTv());
+  const setup = usePlayerSetup(cinemaOpen);
+
+  // На входе и в комнате редактируем одни и те же настройки.
+  // До подключения работают только назначение кнопки и сохранение выбора.
+  const isPtt = voiceMode === "ptt";
+  const assignedKey = isPtt ? pttKey : muteKey;
+  const openLabel = threshold ? "По голосу" : "Открытый";
+  const micExpanded = showMic || !!capture;
+  const micControls = !IS_ANDROID && (
+    <>
+      <fieldset className="mic-modes">
+        <legend>Режим микрофона</legend>
+        <div className="mic-options">
+          <label className="radio">
+            <input type="radio" name="voice-mode" checked={!isPtt} onChange={() => changeVoiceMode("open")} />
+            <Icon name="mic" />
+            {openLabel}
+          </label>
+          <label className="radio">
+            <input type="radio" name="voice-mode" checked={isPtt} onChange={() => changeVoiceMode("ptt")} />
+            <Icon name="keyboard" />
+            Нажми и говори
+          </label>
+        </div>
+      </fieldset>
+      <div className="mic-binding">
+        <button type="button" className="quiet" aria-pressed={!!capture}
+          title={capture ? "Отменить назначение" : "Клавиша или кнопка мыши работает и в других окнах"}
+          onClick={() => setCapture(capture ? null : voiceMode)}>
+          <Icon name={isPtt ? "keyboard" : "mic-off"} />
+          {capture ? "Нажми клавишу или кнопку мыши…" : (
+            <>
+              <span>{isPtt ? "Кнопка речи" : "Клавиша микрофона"}</span>
+              {assignedKey !== null ? <Keycap code={assignedKey} /> : <strong>Назначить</strong>}
+            </>
+          )}
+        </button>
+        {(capture || assignedKey !== null) && (
+          <button type="button" className="icon" title={capture ? "Отменить" : "Убрать клавишу"}
+            aria-label={capture ? "Отменить назначение" : "Убрать клавишу"} onClick={() => {
+              if (capture) { setCapture(null); return; }
+              if (isPtt) setPttKey(null);
+              else setMuteKey(null);
+              save(isPtt ? "pttKey" : "muteKey", "");
+            }}>
+            <Icon name="close" />
+          </button>
+        )}
+      </div>
+      {isPtt && (
+        <div className="setting ptt-delay">
+          <label className="setting-label">
+            Задержка после отпускания
+            <span>
+              <input
+                type="number" min={0} max={MAX_PTT_DELAY_MS} step={1}
+                value={pttDelayMs}
+                onFocus={(e) => e.currentTarget.select()}
+                onKeyDown={(e) => { if (e.key === "Enter") e.preventDefault(); }}
+                onChange={(e) => changePttDelay(e.target.valueAsNumber)}
+              />
+              мс
+            </span>
+          </label>
+          <input
+            type="range" min={0} max={MAX_PTT_DELAY_MS} step={1}
+            value={pttDelayMs} aria-label="Задержка после отпускания"
+            aria-valuetext={`${pttDelayMs} мс`}
+            style={{ "--progress": `${100 * pttDelayMs / MAX_PTT_DELAY_MS}%` } as CSSProperties}
+            onChange={(e) => changePttDelay(e.target.valueAsNumber)}
+          />
+          <span className="setting-hint">
+            {pttDelayMs === 0
+              ? "Микрофон выключается сразу"
+              : `Тебя слышно ещё ${pttDelayMs} мс после отпускания кнопки`}
+          </span>
+        </div>
+      )}
+    </>
+  );
+
   if (!joinedRoom) {
     return (
       <main className="login">
@@ -2538,78 +2854,115 @@ export default function App() {
 
         <div className="login-side">
           <form className="login-form" onSubmit={handleConnect}>
-            <UpdateCard />
-            <h1>Войти в зал</h1>
+            <h1>Вход в комнату</h1>
             <label>
-              Как тебя зовут
-              <input
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                maxLength={32}
-                required
-                autoFocus
-              />
-            </label>
-            <label>
-              Комната
-              <input value={room} onChange={(e) => setRoom(e.target.value)} maxLength={32} required />
-            </label>
-            <button type="submit" className="primary" disabled={connecting}>
-              {connecting ? "Подключаюсь…" : "Войти"}
-            </button>
-            {error && <p className="error">{error}</p>}
-
-            <details className="server-settings" open={showServer}>
-              <summary
-                tabIndex={0}
-                onClick={(e) => {
-                  e.preventDefault();
-                  setShowServer((s) => !s);
-                }}
-              >
-                <Icon name="chevron" size={14} />
-                Сервер и пароль
-              </summary>
-              <div className="server-fields">
-              <label>
-                Адрес сервера
-                <input value={server} onChange={(e) => setServer(e.target.value)} required />
-              </label>
-              <label>
-                Пароль сервера
+              Твоё имя
+              <span className="login-field">
+                {name.trim()
+                  ? <SeatBadge member={{ name, avatar: myAvatar }} small />
+                  : <Icon name="user" size={18} />}
                 <input
-                  type={showPassword ? "text" : "password"}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Если сервер с паролем"
-                  autoComplete="off"
+                  value={name}
+                  placeholder="Имя или ник"
+                  onChange={(e) => setName(e.target.value)}
+                  maxLength={32}
+                  required
+                  autoFocus
                 />
-              </label>
-              <button
-                type="button"
-                className="link-button"
-                onClick={() => setShowPassword((v) => !v)}
-              >
-                {showPassword ? "Скрыть пароль" : "Показать пароль"}
-              </button>
-              <LogsButton />
+              </span>
+            </label>
+            <label>
+              Название комнаты
+              <span className="login-field">
+                <Icon name="hash" size={18} />
+                <input value={room} onChange={(e) => setRoom(e.target.value)} maxLength={32} required />
+              </span>
+            </label>
+            {!IS_ANDROID && (
+              <div className="login-mic">
+                <button type="button" className="mic-summary" aria-expanded={micExpanded}
+                  aria-controls="mic-preferences" onClick={() => {
+                    setCapture(null);
+                    setShowMic(!micExpanded);
+                  }}>
+                  <Icon name={isPtt ? "keyboard" : "mic"} size={18} />
+                  Режим микрофона
+                  <span>{micExpanded ? "Свернуть" : isPtt ? pttKey === null ? "Назначь кнопку" : "Нажми и говори" : openLabel}</span>
+                  <Icon name="chevron" size={16} />
+                </button>
+                <div id="mic-preferences" hidden={!micExpanded}>{micControls}</div>
               </div>
-            </details>
-            <LoginVersion />
+            )}
+            {!isTv() && voiceMode === "open" && (
+              <label className="setting-check join-muted">
+                <input type="checkbox" checked={joinMuted} onChange={(e) => {
+                  setJoinMuted(e.target.checked);
+                  save("joinMuted", e.target.checked ? "1" : "0");
+                }} />
+                Выключить микрофон при входе
+              </label>
+            )}
+            <button type="submit" className="primary" disabled={connecting || !!capture}>
+              {connecting ? "Подключаюсь…" : "Войти в комнату"}
+              <Icon name="enter" size={18} />
+            </button>
+            {error && <p className="error" role="alert">{error}</p>}
 
-            <details className="server-settings" open={showThemes}>
-              <summary
-                tabIndex={0}
-                onClick={(e) => {
-                  e.preventDefault();
-                  setShowThemes((s) => !s);
-                }}
-              >
-                <Icon name="chevron" size={14} />
-                Темы
-              </summary>
-              <ThemePicker />
-            </details>
+            <div className="login-extras">
+              <details className="server-settings" open={showServer}>
+                <summary
+                  tabIndex={0}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    setShowThemes(false);
+                    setShowServer((s) => !s);
+                  }}
+                >
+                  <Icon name="chevron" size={14} />
+                  Сервер и пароль
+                </summary>
+                <div className="server-fields">
+                  <label>
+                    Адрес сервера
+                    <input value={server} onChange={(e) => setServer(e.target.value)} required />
+                  </label>
+                  <label>
+                    Пароль сервера
+                    <input
+                      type={showPassword ? "text" : "password"}
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder="Если сервер с паролем"
+                      autoComplete="off"
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    className="link-button"
+                    onClick={() => setShowPassword((v) => !v)}
+                  >
+                    {showPassword ? "Скрыть пароль" : "Показать пароль"}
+                  </button>
+                  <LogsButton />
+                </div>
+              </details>
+              <details className="server-settings" open={showThemes}>
+                <summary
+                  tabIndex={0}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    setShowServer(false);
+                    setShowThemes((s) => !s);
+                  }}
+                >
+                  <Icon name="chevron" size={14} />
+                  Цвет темы
+                </summary>
+                <ThemePicker />
+              </details>
+            </div>
+            <UpdateCard />
+            <LoginVersion />
           </form>
         </div>
       </main>
@@ -2629,25 +2982,27 @@ export default function App() {
     : `Пульт у ${hostName ?? "кого-то"}, в зале ${people(members.length)}`;
 
   const transmitting =
-    voiceStatus === "connected" && !deafened && (voiceMode === "open" ? micOn : pttPressed);
+    voiceStatus === "connected" && !deafened && (voiceMode === "open" ? micOn : pttActive);
   const voiceTitle =
     voiceStatus === "connected"
-      ? "Голос подключён"
+      ? network === "reconnecting" ? "Восстанавливаю связь…" : network === "weak" ? "Слабая связь" : "На связи"
       : voiceStatus === "connecting"
         ? "Подключаюсь к голосу…"
         : voiceAccess
           ? "Голос отключён"
           : "Голос на сервере не настроен";
-  const voiceHint = voiceError
-    ? voiceError
+  const voiceHint = micError || voiceError
+    ? micError || voiceError
     : voiceStatus !== "connected"
       ? ""
       : deafened
         ? "Звук выключен"
         : voiceMode === "ptt"
           ? pttKey !== null
-            ? `Нажми и говори: ${keyName(pttKey)}`
+            ? <>{transmitting ? "Микрофон включён" : "Удерживай"} <Keycap code={pttKey} /></>
             : "Назначь кнопку в настройках"
+          : micOn && threshold && !IS_ANDROID
+            ? `Активация голосом · ${threshold} дБ`
           : micOn
             ? remoteLeft !== null
               ? `Говори — ещё ${remoteLeft} с («Назад» — выключить)`
@@ -2656,7 +3011,132 @@ export default function App() {
               ? "Говорить — кнопка микрофона на пульте"
               : "Микрофон выключен";
 
+  const sharingNow = sharing || watching;
+  const lounge = !cinemaOpen && !fullscreen && !mini;
+  const centerDock = !fullscreen && !mini && !isTv();
+  const inChat = chatOpen && !voiceSettings;
+  const totalUnread = [...threads.values()].reduce((sum, t) => sum + t.unread, 0);
+  const activeUnread = threads.get(recipient)?.unread ?? 0;
+  const nextUnread = [...threads].find(([id, t]) => id !== recipient && t.unread)?.[0];
+  const hasDraft = (peer: Peer) => {
+    const d = threads.get(peer)?.draft;
+    return (!inChat || recipient !== peer) && (d?.reply || d?.text.trim());
+  };
+  const threadLabel = (peer: Peer, name: string) => {
+    const count = threads.get(peer)?.unread;
+    return name + (hasDraft(peer) ? " · Черновик" : "") + (count ? ` · Новые (${countLabel(count)})` : "");
+  };
+  const threadMarks = (peer: Peer) => {
+    const count = threads.get(peer)?.unread;
+    if (!count && !hasDraft(peer)) return null;
+    return <span className="thread-marks" aria-hidden="true">
+      {hasDraft(peer) && <Icon name="pencil" size={15} />}
+      {!!count && <b className="unread-count">{countLabel(count)}</b>}
+    </span>;
+  };
+  const contacts = members.filter((m) => m.id !== me && m.direct);
+  const ownMember = members.find((m) => m.id === me);
+  const membersByName = new Map(members.map((member) => [member.name, member]));
+  const from = members.find((m) => String(m.id) === offer)?.name ?? "Участник";
+  const alone = lounge && !sharingNow && members.length === 1;
+  const inVoiceCount = members.filter((m) => m.online && m.in_voice).length;
+  const stagePeople = (compact: boolean) => (
+    <RoomStage members={members} me={me} speakers={speakers} compact={compact}
+      badge={(m, speaking) => <SeatBadge member={m} speaking={speaking} offline={!m.online} />}
+      onSelect={(m, el) => toggleMemberMenu(m, el)}
+      emptyAction={
+        <div className="solo-invite">
+          <h2>Пригласи друзей</h2>
+          <p>Поделись ссылкой на комнату</p>
+          <button className="quiet" onClick={copyInvite}>
+            <Icon name={invited ? "check" : "link"} size={18} />
+            {invited ? "Ссылка скопирована" : "Скопировать ссылку"}
+          </button>
+        </div>
+      } />
+  );
+  const dock = (
+          <div className="voice-dock" role="group" aria-label="Управление звонком">
+            <div className="voice-state" role="status" aria-atomic="true">
+              <span className={voiceStatus === "connected" && network === "ok" ? "voice-title on" : "voice-title"}>
+                {voiceTitle}
+              </span>
+              {voiceHint && (
+                <span className={voiceError || micError ? "voice-hint error" : "voice-hint"}>{voiceHint}</span>
+              )}
+            </div>
+            {voiceMode === "open" && (
+              <button
+                className={micOn && !deafened ? "dock mic-live" : "dock off"}
+                onClick={() => {
+                  // ТВ: включается только кнопкой на пульте (звук идёт с пульта).
+                  if (!isTv()) setMicOn((on) => !on);
+                  else if (micOn) stopRemoteMic();
+                  else setError("Нажми кнопку микрофона на пульте");
+                }}
+                disabled={voiceStatus !== "connected" || deafened}
+                aria-pressed={micOn && !deafened}
+                aria-label={micOn ? "Выключить микрофон" : "Включить микрофон"}
+                title={
+                  (micOn ? "Выключить микрофон" : "Включить микрофон") +
+                  (muteKey !== null && voiceMode === "open" ? ` (${keyName(muteKey)})` : "")
+                }
+              >
+                {remoteLeft !== null && micOn && !deafened ? (
+                  <span className="mic-left">{remoteLeft}</span>
+                ) : (
+                  <Icon name={micOn && !deafened ? "mic" : "mic-off"} size={18} />
+                )}
+                <span className="dock-label">Микрофон</span>
+              </button>
+            )}
+            {voiceMode === "ptt" && (
+              <button className={transmitting ? "dock talking" : "dock idle"}
+                onClick={showAudioSettings} title="Настроить кнопку речи" aria-label="Настроить кнопку речи">
+                <Icon name={transmitting ? "mic" : "mic-off"} size={18} />
+                <span className="dock-label">По кнопке</span>
+              </button>
+            )}
+            <button
+              className={deafened ? "dock off" : "dock"}
+              onClick={() => setDeafened((d) => !d)}
+              disabled={voiceStatus !== "connected"}
+              aria-label={deafened ? "Включить звук" : "Выключить звук"}
+              aria-pressed={!deafened}
+              title={deafened ? "Включить звук" : "Выключить звук от всех"}
+            >
+              <Icon name={deafened ? "headphones-off" : "headphones"} size={18} />
+              <span className="dock-label">Звук</span>
+            </button>
+            <button
+              className={voiceSettings ? "dock active" : "dock"}
+              onClick={voiceSettings && chatOpen ? closeSettings : showAudioSettings}
+              aria-label="Настройки голоса"
+              aria-expanded={voiceSettings && chatOpen}
+              title="Настройки голоса"
+            >
+              <Icon name="sliders" size={18} />
+              <span className="dock-label">Настройки</span>
+            </button>
+            {voiceAccess && (voiceStatus === "error" || voiceStatus === "off") && (
+              <button className="quiet retry-voice" disabled={reconnecting} onClick={() => {
+                if (ownMember?.direct) run(() => send({ type: "refresh_voice" }));
+                else setVoiceAccess({ ...voiceAccess });
+              }}>Вернуть голос</button>
+            )}
+            {!IS_ANDROID && centerDock && (!offer || sharing) && (
+              <button className={sharing ? "share-main stop" : "share-main"} onClick={toggleScreenShare}
+                disabled={voiceStatus !== "connected" || picking || !!browsing}
+                aria-label={sharing ? "Остановить показ" : "Показать экран"}
+                title={sharing ? "Остановить показ" : browsing ? "Закрой обзор для показа экрана" : "Показать окно со звуком или весь экран без звука"}>
+                <Icon name="cast" size={18} /><span>{sharing ? "Остановить показ" : "Показать экран"}</span>
+              </button>
+            )}
+          </div>
+  );
   const roomClass = [
+    lounge && "lounge",
+    sharingNow && "presenting",
     "room",
     fullscreen && "fullscreen",
     mini && "mini",
@@ -2670,15 +3150,55 @@ export default function App() {
 
   return (
     <main className={roomClass}>
+      {lounge && (
+        <nav className="room-nav" aria-label="Общение">
+          <h2>В комнате</h2>
+          <button className={inChat && recipient === null ? "current" : ""} aria-current={inChat && recipient === null}
+            onClick={() => openThread(null)} aria-label={threadLabel(null, "Общий чат")} title={threadLabel(null, "Общий чат")}>
+            <Icon name="chat" size={18} /><span>Общий чат</span>
+            {threadMarks(null)}
+          </button>
+          <button onClick={() => { setCinema(true); setSideTab("chat"); }}>
+            <Icon name="film" size={18} /><span>Кинозал</span>
+          </button>
+          {members.length > 1 && <h2>Личные сообщения</h2>}
+          <div className="thread-list">
+            {contacts.map((m) => (
+              <button key={m.id} className={inChat && recipient === m.id ? "current" : ""} onClick={() => openThread(m.id)}
+                title={threadLabel(m.id, m.name)} aria-current={inChat && recipient === m.id}
+                aria-label={threadLabel(m.id, m.name)}>
+                <SeatBadge member={m} small offline={!m.online} />
+                <span>{m.name}</span>
+                {threadMarks(m.id)}
+              </button>
+            ))}
+            {!contacts.length && members.length > 1 && <p className="muted">Для личных сообщений обновите приложение и сервер</p>}
+          </div>
+          {ownMember && <button className="my-profile" onClick={(e) => toggleMemberMenu(ownMember, e.currentTarget)}>
+            <SeatBadge member={ownMember} small />
+            <span className="profile-caption"><strong>{ownMember.name}</strong><small>{ownMember.status || "Мой профиль"}</small></span>
+            <Icon name="more" size={16} />
+          </button>}
+        </nav>
+      )}
       <section className="stage">
         {!fullscreen && !mini && (
           <header className="stage-header">
+            {lounge && <span className="room-symbol"><Icon name="wave" size={22} /></span>}
             <div className="room-title">
-              <h1>{joinedRoom}</h1>
-              <p>{roomStatus}</p>
+              <h1 title={joinedRoom}>{joinedRoom}</h1>
+              <p>{lounge ? `В разговоре · ${inVoiceCount} из ${members.length}` : roomStatus}</p>
             </div>
             <div className="header-actions">
               <UpdatePill />
+              {!media && !browsing && !isTv() && !sharingNow && (
+                <button className="ghost cinema-switch" aria-label={cinemaOpen ? "Вернуться к разговору" : "Открыть кинозал"}
+                  title={cinemaOpen ? "Вернуться к разговору" : "Открыть кинозал"}
+                  onClick={() => {setCinema(!cinemaOpen); setSideTab("chat");}}>
+                  <Icon name={cinemaOpen ? "headphones" : "play"} size={16} />
+                  {cinemaOpen ? "Разговор" : "Кинозал"}
+                </button>
+              )}
               {isHost && media !== null && (
                 <button
                   className="ghost close-media"
@@ -2689,7 +3209,7 @@ export default function App() {
                   Закрыть видео
                 </button>
               )}
-              <button
+              {cinemaOpen && <button
                 className={adhd ? "ghost adhd-toggle on" : "ghost adhd-toggle"}
                 onClick={toggleAdhd}
                 title={
@@ -2698,49 +3218,38 @@ export default function App() {
                     : "СДВГ-режим: сбоку без звука идёт Subway Surfers, мыло, ковры… (только у тебя)"
                 }
               >
-                <span aria-hidden="true">🧠</span>
+                <Icon name="panel" />
                 {adhd ? "СДВГ: вкл" : "СДВГ"}
-              </button>
-              {!IS_ANDROID && (
-              <button
-                className={sharing ? "ghost sharing" : "ghost"}
-                onClick={toggleScreenShare}
-                disabled={voiceStatus !== "connected"}
-                title={
-                  voiceStatus === "connected"
-                    ? sharing
-                      ? "Остановить показ экрана"
-                      : "Показать друзьям экран или окно со звуком"
-                    : "Показ экрана работает, когда подключён голос"
-                }
-              >
-                <Icon name="cast" size={17} />
-                {sharing ? "Остановить показ" : "Экран"}
-              </button>
-              )}
-              <button
-                className={invited ? "ghost done" : "ghost"}
+              </button>}
+              {!alone && <button
+                className={invited ? "ghost invite done" : "ghost invite"}
                 onClick={copyInvite}
+                aria-label={invited ? "Ссылка скопирована" : "Пригласить в комнату"}
                 title="Скопировать приглашение для друга"
               >
-                <Icon name="enter" size={17} />
-                {invited ? "Скопировано" : "Позвать"}
-              </button>
+                <Icon name={invited ? "check" : "invite"} size={18} />
+                {invited ? "Скопировано" : "Пригласить"}
+              </button>}
               <button
                 className="ghost icon-only"
-                onClick={() => setChatOpen((o) => !o)}
-                title={chatOpen ? "Скрыть чат (Tab)" : "Показать чат (Tab)"}
-                aria-label={chatOpen ? "Скрыть чат" : "Показать чат"}
+                ref={chatToggle}
+                onClick={() => { if (inChat) closeChat(); else openThread(recipient); }}
+                aria-keyshortcuts="Control+j"
+                title={inChat ? "Скрыть чат (Ctrl+J)" : "Показать чат (Ctrl+J)"}
+                aria-label={(inChat ? "Скрыть чат" : "Показать чат") + (totalUnread ? `, непрочитанных ${totalUnread}` : "")}
+                aria-expanded={chatOpen && !voiceSettings}
               >
-                <Icon name="panel" size={18} />
+                <Icon name="chat" size={18} />
+                {totalUnread > 0 && <span className="unread-count">{countLabel(totalUnread)}</span>}
               </button>
               <button
-                className="ghost icon-only"
+                className="ghost leave"
                 onClick={handleLeave}
-                title="Выйти из зала"
-                aria-label="Выйти из зала"
+                title="Выйти из комнаты"
+                aria-label="Выйти из комнаты"
               >
                 <Icon name="leave" size={18} />
+                <span>Выйти</span>
               </button>
             </div>
           </header>
@@ -2751,7 +3260,28 @@ export default function App() {
             <span>Связь с сервером пропала. Переподключаюсь — видео пока идёт дальше.</span>
           </div>
         )}
-        {!fullscreen && !mini && (
+        {!fullscreen && !mini && setup}
+        {offer && !sharing && !mini && (
+          <div className="notice share-notice">
+            <Icon name="cast" size={16} />
+            <span>{from} показывает экран</span>
+            {watching && <input type="range" min="0" max="1" step="0.05" value={shareVolume}
+              aria-label="Громкость демонстрации" onChange={(e) => {
+                setShareVolume(Number(e.target.value)); save("shareVolume", e.target.value);
+              }} />}
+            {screenShare && document.fullscreenEnabled && (
+              <button className="quiet icon-only" aria-label="Развернуть показ" title="Развернуть показ"
+                onClick={() => screenRef.current?.requestFullscreen().catch(() => setError("Не удалось развернуть показ"))}>
+                <Icon name="fullscreen" size={16} />
+              </button>
+            )}
+            <button className="quiet" onClick={() => {
+              if (browsing) closeBrowser();
+              voice.watchScreen(!watching);
+            }}>{watching ? "Не смотреть" : "Смотреть"}</button>
+          </div>
+        )}
+        {cinemaOpen && !sharingNow && !setup && !fullscreen && !mini && (
           <form className="source-bar" onSubmit={handleOpenUrl}>
             <button
               type="button"
@@ -2947,6 +3477,10 @@ export default function App() {
                 Остановить показ
               </button>
             </div>
+          ) : watching ? (
+            <div className="video-placeholder">Подключаюсь к показу…</div>
+          ) : lounge ? (
+            stagePeople(false)
           ) : cover && media ? (
             <CoverView cover={cover} paused={info?.paused ?? true} />
           ) : IS_ANDROID && media && player.running && info?.duration != null ? null : (
@@ -2962,7 +3496,8 @@ export default function App() {
           )}
         </div>
 
-        {!mini && (
+        {sharingNow && !fullscreen && !mini && stagePeople(true)}
+        {!mini && !setup && !sharingNow && !lounge && (
         <PlayerControls
           onHover={(over) => (overControlsRef.current = over)}
           info={info}
@@ -2988,6 +3523,7 @@ export default function App() {
           canShareSubtitles={isHost && media !== null}
         />
         )}
+        {centerDock && dock}
         {error && !chatOpen && (
           <p className="error stage-error" onClick={() => setError(null)} title="Скрыть">
             {error}
@@ -2996,7 +3532,11 @@ export default function App() {
       </section>
 
       {chatOpen && (
-        <aside className="side">
+        <aside className="side" onKeyDown={(e) => {
+          if (e.key !== "Escape" || e.defaultPrevented || capture || memberMenu || emojiOpen || stickersOpen) return;
+          if (voiceSettings) { e.stopPropagation(); closeSettings(); }
+          else if (lounge && !isTv()) { e.stopPropagation(); closeChat(); }
+        }}>
           <div className="hall">
             <h2>В зале</h2>
             <ul onScroll={() => setMemberMenu(null)}>
@@ -3017,7 +3557,7 @@ export default function App() {
                       m.id === me
                         ? "Статус и аватарка"
                         : isHost
-                          ? "Громкость, передать пульт или выгнать"
+                          ? "Громкость, передать пульт или исключить"
                           : "Громкость этого человека — только у тебя"
                     }
                     aria-haspopup={manageable ? "menu" : undefined}
@@ -3073,203 +3613,205 @@ export default function App() {
                 );
               })}
             </ul>
-            {memberMenu &&
-              (() => {
-                const m = members.find((x) => x.id === memberMenu.id);
-                if (m && m.id === me) {
-                  return (
-                    <ProfileMenu
-                      key={m.id}
-                      member={m}
-                      anchor={memberMenu}
-                      status={myStatus}
-                      avatar={myAvatar}
-                      onChange={changeProfile}
-                    />
-                  );
-                }
-                return (
-                  m && (
-                    <MemberMenu
-                      key={m.id}
-                      member={m}
-                      anchor={memberMenu}
-                      isHost={isHost}
-                      volume={volumes[m.name] ?? 1}
-                      onVolume={(v) => changeVolume(m.name, v)}
-                      onClose={() => setMemberMenu(null)}
-                      onTransfer={() => handleTransfer(m)}
-                      onKick={() => handleKick(m)}
-                    />
-                  )
-                );
-              })()}
           </div>
 
           {voiceSettings ? (
-            <div className="voice-settings">
-              <h2>Настройки</h2>
-              <div className="setting">
-                <span className="setting-label">Тема</span>
-                <ThemePicker />
+            <div className="voice-settings" ref={settingsPane}>
+              <div className="settings-title">
+                <h2>Настройки</h2>
+                <button className="icon" aria-label="Закрыть настройки" title="Закрыть настройки"
+                  onClick={closeSettings}><Icon name="close" size={18} /></button>
+                <div className="settings-nav" role="group" aria-label="Раздел настроек">
+                  <button aria-pressed={settingsPage === "voice"} onClick={() => setSettingsPage("voice")}>
+                    <Icon name="mic" />Голос
+                  </button>
+                  <button aria-pressed={settingsPage === "app"} onClick={() => { setCapture(null); setSettingsPage("app"); }}>
+                    <Icon name="settings" />Приложение
+                  </button>
+                </div>
               </div>
-              <AppVersion />
-              <label className="setting-check">
-                <input
-                  type="checkbox"
-                  checked={sounds}
-                  onChange={(e) => {
-                    setSounds(e.target.checked);
-                    setSoundsEnabled(e.target.checked);
-                    if (e.target.checked) sound.join();
-                  }}
-                />
-                Звуки: микрофон, вход и выход людей, упоминания
-              </label>
-              {!IS_ANDROID && (
-              <label className="setting-check">
-                <input
-                  type="checkbox"
-                  checked={closeToTray}
-                  onChange={(e) => {
-                    setCloseToTray(e.target.checked);
-                    save("closeToTray", e.target.checked ? "1" : "0");
-                  }}
-                />
-                Крестик сворачивает в трей (значок у часов), а не закрывает
-              </label>
-              )}
-              <DpiSettings />
-              <h3 className="settings-sub">Голос</h3>
-              {!IS_ANDROID && (
-              <fieldset>
-                <legend>Микрофон</legend>
-                <label className="radio">
-                  <input
-                    type="radio"
-                    name="voice-mode"
-                    checked={voiceMode === "open"}
-                    onChange={() => changeVoiceMode("open")}
-                  />
-                  Всегда включён, выключаю кнопкой
-                </label>
-                <label className="radio">
-                  <input
-                    type="radio"
-                    name="voice-mode"
-                    checked={voiceMode === "ptt"}
-                    onChange={() => changeVoiceMode("ptt")}
-                  />
-                  Нажми и говори
-                </label>
-              </fieldset>
-              )}
+              {settingsPage === "voice" ? <>
+                {micControls}
 
-              {voiceMode === "open" && !IS_ANDROID && (
-                <div className="setting">
-                  <span className="setting-label">
-                    Клавиша вкл/выкл микрофона — работает и в других окнах
+                {voiceMode === "open" && !IS_ANDROID && (
+                  <label className="setting">
+                    <span className="setting-label">Активация голосом</span>
+                    <select value={threshold} onChange={(e) => {
+                      setThreshold(Number(e.target.value)); save("micThreshold", e.target.value);
+                    }}>
+                      <option value="0">Всегда включён</option>
+                      <option value="-55">Тихая речь (−55 дБ)</option>
+                      <option value="-45">Обычная речь (−45 дБ)</option>
+                      <option value="-35">Громкая речь (−35 дБ)</option>
+                    </select>
+                  </label>
+                )}
+                <label className="setting">
+                  <span className="setting-label">Шумоподавление</span>
+                  <select
+                    value={noise}
+                    onChange={(e) => {
+                      const mode = e.target.value === "standard" ? "standard" : "strong";
+                      setNoise(mode);
+                      save("noise", mode);
+                    }}
+                  >
+                    <option value="strong">Сильное (RNNoise)</option>
+                    <option value="standard">Обычное</option>
+                  </select>
+                </label>
+
+                <label className="setting">
+                  <span className="setting-label">Устройство ввода</span>
+                  <select value={micDevice} onChange={(e) => changeMic(e.target.value)}>
+                    <option value="">Как в системе</option>
+                    {mics
+                      .filter((d) => d.deviceId && d.deviceId !== "default")
+                      .map((d) => (
+                        <option key={d.deviceId} value={d.deviceId}>
+                          {d.label || "Микрофон"}
+                        </option>
+                      ))}
+                  </select>
+                </label>
+
+                {outputs.length > 0 && (
+                  <label className="setting">
+                    <span className="setting-label">Вывод звука</span>
+                    <select value={outputId} disabled={voiceStatus !== "connected"}
+                      onChange={(e) => setOutputId(e.target.value)}>
+                      <option value="">Как в системе</option>
+                      {outputs.filter((d) => d.deviceId && d.deviceId !== "default").map((d, i) => (
+                        <option key={d.deviceId} value={d.deviceId}>{d.label || `Устройство ${i + 1}`}</option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+                {members.some((m) => m.id !== me) && (
+                  <div className="setting">
+                    <span className="setting-label">Громкость друзей</span>
+                    {members
+                      .filter((m) => m.id !== me)
+                      .map((m) => (
+                        <label key={m.id} className="volume-row">
+                          <span className="seat-name">{m.name}</span>
+                          <input
+                            type="range"
+                            min={0}
+                            max={1}
+                            step={0.05}
+                            value={volumes[m.name] ?? 1}
+                            onChange={(e) => changeVolume(m.name, Number(e.target.value))}
+                            aria-label={`Громкость ${m.name}`}
+                          />
+                          <span className="pct">{Math.round((volumes[m.name] ?? 1) * 100)}%</span>
+                        </label>
+                      ))}
+                  </div>
+                )}
+
+              </> : <>
+                {!IS_ANDROID && (
+                  <label className="setting">
+                    <span className="setting-label">Качество следующей демонстрации</span>
+                    <select value={shareMode} onChange={(e) => {
+                      setShareMode(e.target.value as ShareMode); save("shareMode", e.target.value);
+                    }}>
+                      {Object.entries(SHARE_MODES).map(([id, mode]) => (
+                        <option key={id} value={id}>{mode.label} · {mode.bitrate / 1e6} Мбит/с</option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+                <label className="setting-check">
+                  <input type="checkbox" checked={rememberChat} onChange={(e) => {
+                    setRememberChat(e.target.checked);
+                    save("rememberChat", e.target.checked ? "1" : "0");
+                    if (!e.target.checked) clearRoomHistory();
+                  }} />
+                  <span>Сохранять общий чат на устройстве
+                    <small>До 200 сообщений за 7 дней. При отключении история удалится.</small>
                   </span>
-                  <button className="quiet" onClick={() => setCapturingMute((c) => !c)}>
-                    {capturingMute
-                      ? "Нажми клавишу или кнопку мыши…"
-                      : muteKey !== null
-                        ? `${keyName(muteKey)}, изменить`
-                        : "Назначить клавишу"}
-                  </button>
-                  {muteKey !== null && !capturingMute && (
-                    <button
-                      className="link-button"
-                      onClick={() => {
-                        setMuteKey(null);
-                        save("muteKey", "");
-                      }}
-                    >
-                      Убрать клавишу
-                    </button>
-                  )}
-                </div>
-              )}
-
-              {voiceMode === "ptt" && !IS_ANDROID && (
+                </label>
                 <div className="setting">
-                  <span className="setting-label">Кнопка — работает и в других окнах</span>
-                  <button className="quiet" onClick={() => setCapturing((c) => !c)}>
-                    {capturing
-                      ? "Нажми клавишу или кнопку мыши…"
-                      : pttKey !== null
-                        ? `${keyName(pttKey)}, изменить`
-                        : "Назначить кнопку"}
-                  </button>
+                  <span className="setting-label">Тема</span>
+                  <ThemePicker />
                 </div>
-              )}
+                <AppVersion />
+                <label className="setting-check">
+                  <input
+                    type="checkbox"
+                    checked={sounds}
+                    onChange={(e) => {
+                      setSounds(e.target.checked);
+                      setSoundsEnabled(e.target.checked);
+                      if (e.target.checked) sound.join();
+                    }}
+                  />
+                  Звуки микрофона, входа, выхода и упоминаний
+                </label>
+                {!IS_ANDROID && (
+                <label className="setting-check">
+                  <input
+                    type="checkbox"
+                    checked={closeToTray}
+                    onChange={(e) => {
+                      setCloseToTray(e.target.checked);
+                      save("closeToTray", e.target.checked ? "1" : "0");
+                    }}
+                  />
+                  Сворачивать в трей при закрытии окна
+                </label>
+                )}
+                <DpiSettings />
+                {!IS_ANDROID && (
+                  <div className="setting">
+                    <span className="setting-label">Если что-то не работает</span>
+                    <LogsButton />
+                  </div>
+                )}
 
-              <label className="setting">
-                <span className="setting-label">Шумоподавление</span>
-                <select
-                  value={noise}
-                  onChange={(e) => {
-                    const mode = e.target.value === "standard" ? "standard" : "strong";
-                    setNoise(mode);
-                    save("noise", mode);
-                  }}
-                >
-                  <option value="strong">Сильное — глушит клавиатуру и фон</option>
-                  <option value="standard">Обычное</option>
-                </select>
-              </label>
-
-              <label className="setting">
-                <span className="setting-label">Устройство</span>
-                <select value={micDevice} onChange={(e) => changeMic(e.target.value)}>
-                  <option value="">Как в Windows</option>
-                  {mics
-                    .filter((d) => d.deviceId && d.deviceId !== "default")
-                    .map((d) => (
-                      <option key={d.deviceId} value={d.deviceId}>
-                        {d.label || "Микрофон"}
-                      </option>
-                    ))}
-                </select>
-              </label>
-
-              {members.some((m) => m.id !== me) && (
-                <div className="setting">
-                  <span className="setting-label">Громкость друзей</span>
-                  {members
-                    .filter((m) => m.id !== me)
-                    .map((m) => (
-                      <label key={m.id} className="volume-row">
-                        <span className="seat-name">{m.name}</span>
-                        <input
-                          type="range"
-                          min={0}
-                          max={1}
-                          step={0.05}
-                          value={volumes[m.name] ?? 1}
-                          onChange={(e) => changeVolume(m.name, Number(e.target.value))}
-                          aria-label={`Громкость ${m.name}`}
-                        />
-                        <span className="pct">{Math.round((volumes[m.name] ?? 1) * 100)}%</span>
-                      </label>
-                    ))}
-                </div>
-              )}
-
-              {!IS_ANDROID && (
-                <div className="setting">
-                  <span className="setting-label">Если что-то не работает</span>
-                  <LogsButton />
-                </div>
-              )}
-
-              <button className="primary" onClick={() => setVoiceSettings(false)}>
+              </>}
+              <button className="primary" onClick={closeSettings}>
                 Готово
               </button>
             </div>
           ) : (
             <>
-            <div className="side-tabs" role="tablist">
+            {lounge && (
+              <div className="thread-heading">
+                {recipientMember ? <SeatBadge member={recipientMember} small /> : <Icon name="chat" size={18} />}
+                <h2>{recipient === null ? "Общий чат" : recipientMember?.name ?? "Собеседник вышел"}</h2>
+                <button className="icon" aria-label="Закрыть чат" title="Закрыть чат"
+                  onClick={closeChat}><Icon name="close" size={18} /></button>
+              </div>
+            )}
+            <div className="thread-switch">
+              {lounge && <button className="icon back-chat" onClick={closeChat} aria-label="Вернуться к разговору" title="Вернуться к разговору">
+                <Icon name="back" size={18} />
+              </button>}
+              <select aria-label="Выбрать переписку" value={recipient ?? ""}
+                onChange={(e) => openThread(e.target.value === "" ? null : Number(e.target.value))}>
+                <option value="">{threadLabel(null, "Общий чат")}</option>
+                {contacts.map((m) => <option key={m.id} value={m.id}>
+                  {threadLabel(m.id, `Лично · ${m.name}`)}
+                </option>)}
+                {recipient !== null && !recipientMember && <option value={recipient}>Собеседник вышел</option>}
+              </select>
+              {nextUnread !== undefined && (
+                <button type="button" className="next-unread" onClick={() => openThread(nextUnread)}
+                  aria-label={`Перейти к непрочитанным сообщениям, всего ${totalUnread - activeUnread}`}
+                  title="Открыть переписку с новыми сообщениями">
+                  <Icon name="chat" size={18} />
+                  <b className="unread-count">{countLabel(totalUnread - activeUnread)}</b>
+                </button>
+              )}
+            </div>
+            {recipient !== null && <div className="dm-label">
+              <span>{unavailable ? "Собеседник недоступен" : "Личное · до выхода из комнаты"}</span>
+              <button className="link-button" onClick={() => openThread(null)}>В общий чат</button>
+            </div>}
+            {recipient === null && !lounge && <div className="side-tabs" role="tablist">
               <button
                 role="tab"
                 aria-selected={sideTab === "chat"}
@@ -3295,8 +3837,8 @@ export default function App() {
               >
                 История
               </button>
-            </div>
-            {sideTab === "history" ? (
+            </div>}
+            {setup && sideTab !== "chat" ? (<div className="chat-empty">Готовлю кинозал…</div>) : recipient === null && sideTab === "history" ? (
               <HistoryPanel
                 list={history}
                 isHost={isHost}
@@ -3314,7 +3856,7 @@ export default function App() {
                   setHistory([]);
                 }}
               />
-            ) : sideTab === "suggest" ? (
+            ) : recipient === null && sideTab === "suggest" ? (
               <SuggestionsPanel
                 list={spin ? spin.list : suggestions}
                 me={me}
@@ -3380,10 +3922,21 @@ export default function App() {
                 }
               />
             ) : (
-            <div className="lines">
-              {lines.map((l) =>
+            <ChatTimeline
+              key={recipient ?? "room"}
+              lines={thread}
+              unread={activeUnread}
+              onRead={() => dispatchThread({ type: "read", peer: recipient })}
+              empty={!unavailable && !alone && (
+                <div className="chat-empty">
+                  <Icon name="chat" size={24} />
+                  <span>{recipient === null ? "Напиши первое сообщение" : "Начни личный разговор"}</span>
+                </div>
+              )}
+            >
+              {(l) =>
                 l.kind === "system" ? (
-                  <div key={l.key} className="event">
+                  <div key={l.key} data-key={l.key} className="event">
                     <Icon name={EVENT_ICONS[l.icon]} size={12} />
                     <span>{l.media ? l.text.replace("{title}", mediaTitle(l.media)) : l.text}</span>
                   </div>
@@ -3395,8 +3948,10 @@ export default function App() {
                       .filter(Boolean)
                       .join(" ")}
                   >
-                    <span className="author" style={{ color: NAME_COLORS[colorIndex(l.name)] }}>
+                    <span className="author">
+                      {!l.mine && <SeatBadge member={membersByName.get(l.name) ?? { name: l.name }} small />}
                       {l.name}
+                      <time className="message-time">{new Date(l.at).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })}</time>
                     </span>
                     {l.reply && (
                       <span className="reply-quote">
@@ -3422,10 +3977,9 @@ export default function App() {
                       <Icon name="reply" size={14} />
                     </button>
                   </div>
-                ),
-              )}
-              <div ref={chatEndRef} />
-            </div>
+                )
+              }
+            </ChatTimeline>
             )}
             </>
           )}
@@ -3482,7 +4036,7 @@ export default function App() {
                       title={st.title}
                       onClick={() => {
                         setStickersOpen(false);
-                        run(() => send({ type: "chat", text: stickerMessage(st.id) }));
+                        run(() => sendText(stickerMessage(st.id)));
                       }}
                     >
                       <StickerArt sticker={st} size={64} />
@@ -3490,7 +4044,7 @@ export default function App() {
                   ))}
                 </div>
               )}
-              {typing.size > 0 && (
+              {recipient === null && typing.size > 0 && (
                 <div className="typing-line" aria-live="polite">
                   <span className="typing-dots" aria-hidden="true">
                     <i />
@@ -3525,18 +4079,17 @@ export default function App() {
                 </div>
               )}
               {mentionOptions.length > 0 && (
-                <div className="mention-list" role="listbox" aria-label="Кого упомянуть">
+                <div className="mention-list" id="mentions" role="listbox" aria-label="Кого упомянуть">
                   {mentionOptions.map((m, i) => (
                     <button
                       key={m.id}
+                      id={`mention-${m.id}`}
                       type="button"
                       role="option"
-                      aria-selected={i === 0}
-                      className={i === 0 ? "active" : ""}
-                      onMouseDown={(e) => {
-                        e.preventDefault();
-                        insertMention(m.name);
-                      }}
+                      aria-selected={i === selectedMention}
+                      className={i === selectedMention ? "active" : ""}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => insertMention(m.name)}
                     >
                       <SeatBadge member={m} small />
                       {m.name}
@@ -3545,24 +4098,41 @@ export default function App() {
                 </div>
               )}
               <div className="composer-row">
-                <input
+                <textarea
+                  key={recipient ?? "room"}
+                  rows={1}
                   ref={draftRef}
                   value={draft}
-                  onChange={(e) => onDraftChange(e.target.value)}
+                  onChange={(e) => onDraftChange(e.target.value, e.target.selectionStart)}
+                  onSelect={(e) => setCaretPosition(e.currentTarget.selectionStart)}
                   onKeyDown={(e) => {
-                    if ((e.key === "Tab" || e.key === "Enter") && mentionOptions.length > 0) {
+                    if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+                    if (e.key === "Escape" && mentionOptions.length) {
+                      e.stopPropagation();
+                      setMentionIndex(null);
+                    } else if (mentionOptions.length && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
                       e.preventDefault();
-                      insertMention(mentionOptions[0].name);
+                      const step = e.key === "ArrowDown" ? 1 : -1;
+                      setMentionIndex((selectedMention + step + mentionOptions.length) % mentionOptions.length);
+                    } else if (!e.shiftKey && (e.key === "Tab" || e.key === "Enter") && mentionOptions.length) {
+                      e.preventDefault();
+                      if (!e.repeat) insertMention(mentionOptions[selectedMention].name);
+                    } else if (e.key === "Enter" && !e.shiftKey && !IS_ANDROID) {
+                      e.preventDefault();
+                      if (!e.repeat) e.currentTarget.form?.requestSubmit();
                     } else if (e.key === "Escape" && replyTo) {
                       e.stopPropagation();
                       setReplyTo(null);
                     }
                   }}
                   onFocus={() => setSideTab("chat")}
-                  disabled={reconnecting}
-                  placeholder={reconnecting ? "Ждём связь с сервером…" : "Написать в зал"}
+                  disabled={reconnecting || unavailable}
+                  placeholder={unavailable ? "Чат недоступен" : reconnecting ? "Ждём подключения…" : recipient !== null ? `Лично · ${recipientMember?.name ?? "вышел"}` : "Написать всем"}
                   aria-label="Сообщение"
-                  maxLength={2000}
+                  aria-controls={mentionOptions.length ? "mentions" : undefined}
+                  aria-activedescendant={mentionOptions.length ? `mention-${mentionOptions[selectedMention].id}` : undefined}
+                  title={IS_ANDROID ? undefined : "Enter — отправить, Shift+Enter — новая строка"}
+                  maxLength={MAX_MESSAGE}
                 />
                 <button
                   type="button"
@@ -3591,9 +4161,9 @@ export default function App() {
                 <button
                   type="submit"
                   className="send"
-                  disabled={!draft.trim() || reconnecting}
+                  disabled={!draft.trim() || reconnecting || unavailable}
                   aria-label="Отправить"
-                  title="Отправить: Enter"
+                  title={IS_ANDROID ? "Отправить" : "Отправить (Enter)"}
                 >
                   <Icon name="send" size={16} />
                 </button>
@@ -3601,63 +4171,41 @@ export default function App() {
             </form>
           )}
 
-          <div className="voice-dock">
-            <div className="voice-state">
-              <span className={voiceStatus === "connected" ? "voice-title on" : "voice-title"}>
-                {voiceTitle}
-              </span>
-              {voiceHint && (
-                <span className={voiceError ? "voice-hint error" : "voice-hint"}>{voiceHint}</span>
-              )}
-            </div>
-            {voiceMode === "open" && (
-              <button
-                className={micOn && !deafened ? "dock" : "dock off"}
-                onClick={() => {
-                  // ТВ: включается только кнопкой на пульте (звук идёт с пульта).
-                  if (!isTv()) setMicOn((on) => !on);
-                  else if (micOn) stopRemoteMic();
-                  else setError("Нажми кнопку микрофона на пульте");
-                }}
-                disabled={voiceStatus !== "connected" || deafened}
-                aria-label={micOn ? "Выключить микрофон" : "Включить микрофон"}
-                title={
-                  (micOn ? "Выключить микрофон" : "Включить микрофон") +
-                  (muteKey !== null && voiceMode === "open" ? ` (${keyName(muteKey)})` : "")
-                }
-              >
-                {remoteLeft !== null && micOn && !deafened ? (
-                  <span className="mic-left">{remoteLeft}</span>
-                ) : (
-                  <Icon name={micOn && !deafened ? "mic" : "mic-off"} size={18} />
-                )}
-              </button>
-            )}
-            {voiceMode === "ptt" && (
-              <span className={transmitting ? "dock talking" : "dock idle"} aria-hidden="true">
-                <Icon name={transmitting ? "mic" : "mic-off"} size={18} />
-              </span>
-            )}
-            <button
-              className={deafened ? "dock off" : "dock"}
-              onClick={() => setDeafened((d) => !d)}
-              disabled={voiceStatus !== "connected"}
-              aria-label={deafened ? "Включить звук" : "Выключить звук"}
-              title={deafened ? "Включить звук" : "Выключить звук от всех"}
-            >
-              <Icon name={deafened ? "headphones-off" : "headphones"} size={18} />
-            </button>
-            <button
-              className={voiceSettings ? "dock active" : "dock"}
-              onClick={() => setVoiceSettings((v) => !v)}
-              aria-label="Настройки голоса"
-              title="Настройки голоса"
-            >
-              <Icon name="sliders" size={18} />
-            </button>
-          </div>
+          {!centerDock && dock}
         </aside>
       )}
+            {memberMenu &&
+              (() => {
+                const m = members.find((x) => x.id === memberMenu.id);
+                if (m && m.id === me) {
+                  return (
+                    <ProfileMenu
+                      key={m.id}
+                      member={m}
+                      anchor={memberMenu}
+                      status={myStatus}
+                      avatar={myAvatar}
+                      onChange={changeProfile}
+                    />
+                  );
+                }
+                return (
+                  m && (
+                    <MemberMenu
+                      key={m.id}
+                      member={m}
+                      anchor={memberMenu}
+                      isHost={isHost}
+                      volume={volumes[m.name] ?? 1}
+                      onVolume={(v) => changeVolume(m.name, v)}
+                      onClose={() => setMemberMenu(null)}
+                      onMessage={m.direct && m.online ? () => { setMemberMenu(null); openThread(m.id); } : undefined}
+                      onTransfer={() => handleTransfer(m)}
+                      onKick={() => handleKick(m)}
+                    />
+                  )
+                );
+              })()}
     </main>
   );
 }
@@ -4081,24 +4629,27 @@ function SeatBadge({
   const avatar = member.avatar ?? "";
   const emoji = avatar.startsWith("emoji:") ? avatar.slice(6) : null;
   const color = avatar.startsWith("color:") ? Number(avatar.slice(6)) : NaN;
-  const background = emoji
-    ? "var(--raised-2)"
-    : SEAT_COLORS[(Number.isFinite(color) ? color : colorIndex(member.name)) % SEAT_COLORS.length];
+  const customColor = Number.isInteger(color) && SEAT_COLORS[color];
+  const automatic = !emoji && !customColor;
+  const style: CSSProperties = automatic
+    ? { "--tint": avatarTint(member.name) } as CSSProperties
+    : { background: customColor || "var(--raised-2)" };
   return (
     <span
-      className={["seat", small && "small", speaking && "speaking", offline && "offline", emoji && "emoji"]
+      aria-hidden="true"
+      className={["seat", automatic && "automatic", small && "small", speaking && "speaking", offline && "offline", emoji && "emoji"]
         .filter(Boolean)
         .join(" ")}
-      style={{ background }}
+      style={style}
       title={speaking ? "Говорит" : undefined}
     >
-      {emoji ? <EmojiGlyph emoji={emoji} /> : initial(member.name)}
+      {emoji ? <EmojiGlyph emoji={emoji} /> : <span>{initial(member.name)}</span>}
     </span>
   );
 }
 
 /** Готовые статусы — одним кликом. */
-const STATUSES = ["🚶 Отошёл", "👀 Смотрю краем глаза", "🍕 Ем", "📱 В телефоне", "😴 Засыпаю"];
+const STATUSES = ["Отошёл", "Смотрю краем глаза", "Ем", "В телефоне", "Засыпаю"];
 /** Аватарки-эмодзи — из объёмных смайликов. */
 const AVATAR_EMOJI = ["🍿", "😎", "🤡", "👻", "💀", "🗿", "🥶", "🤪", "😴", "🫡", "🤯", "🥳", "🔥", "👀", "💩", "🎬"];
 
@@ -4123,7 +4674,7 @@ function ProfileMenu({
   const style: CSSProperties = {
     left: anchor.left,
     width: Math.max(anchor.width, 280),
-    ...(below ? { top: anchor.bottom + 6 } : { bottom: window.innerHeight - anchor.top + 6 }),
+    ...(below ? { top: anchor.bottom + 6 } : { bottom: Math.min(window.innerHeight - anchor.top + 6, Math.max(8, window.innerHeight - 390)) }),
   };
   return (
     <div className="member-menu profile-menu" role="menu" style={style}>
@@ -4133,7 +4684,7 @@ function ProfileMenu({
       </div>
       <span className="profile-label">Статус</span>
       <div className="status-chips">
-        <button className={status === null ? "status-chip active" : "status-chip"} onClick={() => onChange(null, avatar)}>
+        <button autoFocus className={status === null ? "status-chip active" : "status-chip"} onClick={() => onChange(null, avatar)}>
           Без статуса
         </button>
         {STATUSES.map((s) => (
@@ -4169,7 +4720,7 @@ function ProfileMenu({
         <button
           className={avatar === null ? "avatar-choice active" : "avatar-choice"}
           onClick={() => onChange(status, null)}
-          title="Буква"
+          title="Автоматически"
         >
           <SeatBadge member={{ name: member.name }} small />
         </button>
@@ -4178,7 +4729,7 @@ function ProfileMenu({
             key={`c${i}`}
             className={avatar === `color:${i}` ? "avatar-choice active" : "avatar-choice"}
             onClick={() => onChange(status, `color:${i}`)}
-            title="Цвет"
+            title={`Цвет ${i + 1}`}
           >
             <SeatBadge member={{ name: member.name, avatar: `color:${i}` }} small />
           </button>
@@ -4205,6 +4756,7 @@ function MemberMenu({
   volume,
   onVolume,
   onClose,
+  onMessage,
   onTransfer,
   onKick,
 }: {
@@ -4216,17 +4768,18 @@ function MemberMenu({
   onVolume: (value: number) => void;
   onClose: () => void;
   onTransfer: () => void;
+  onMessage?: () => void;
   onKick: () => void;
 }) {
   const [confirm, setConfirm] = useState<"transfer" | "kick" | null>(null);
   // Громкость до «Выключить звук» — чтобы вернуть как было.
   const [beforeMute, setBeforeMute] = useState(volume > 0 ? volume : 1);
   // Под строкой, а если внизу не хватает места — над ней.
-  const below = window.innerHeight - anchor.bottom > (isHost ? 260 : 150);
+  const below = window.innerHeight - anchor.bottom > (isHost ? 260 : 160) + (onMessage ? 40 : 0);
   const style: CSSProperties = {
     left: anchor.left,
     width: Math.max(anchor.width, 240),
-    ...(below ? { top: anchor.bottom + 6 } : { bottom: window.innerHeight - anchor.top + 6 }),
+    ...(below ? { top: anchor.bottom + 6 } : { bottom: Math.min(window.innerHeight - anchor.top + 6, Math.max(8, window.innerHeight - 390)) }),
   };
 
   return (
@@ -4265,6 +4818,9 @@ function MemberMenu({
             />
             <span className="pct">{Math.round(volume * 100)}%</span>
           </div>
+          {onMessage && <button role="menuitem" onClick={onMessage}>
+            <Icon name="chat" size={18} />Написать лично
+          </button>}
           {isHost && (
             <>
               <button role="menuitem" onClick={() => setConfirm("transfer")}>
@@ -4273,7 +4829,7 @@ function MemberMenu({
               </button>
               <button role="menuitem" className="danger" onClick={() => setConfirm("kick")}>
                 <Icon name="leave" />
-                Выгнать из зала
+                Исключить из комнаты
               </button>
             </>
           )}
@@ -4282,7 +4838,7 @@ function MemberMenu({
         <div className="member-menu-confirm">
           <p>
             {confirm === "kick"
-              ? `Выгнать ${member.name}? Зайти обратно он сможет сам.`
+              ? `Исключить ${member.name} из комнаты? Можно будет войти снова.`
               : `${member.name} будет ставить видео, паузу и перемотку за всех.`}
           </p>
           <div className="member-menu-actions">
@@ -4298,7 +4854,7 @@ function MemberMenu({
                 else onTransfer();
               }}
             >
-              {confirm === "kick" ? "Выгнать" : "Передать"}
+              {confirm === "kick" ? "Исключить" : "Передать"}
             </button>
           </div>
         </div>
@@ -4749,321 +5305,5 @@ function PlayerControls({
         </button>
       </div>
     </div>
-  );
-}
-
-type IconName =
-  | "panel"
-  | "fullscreen"
-  | "exit-fullscreen"
-  | "folder"
-  | "screen"
-  | "crown"
-  | "close"
-  | "send"
-  | "play"
-  | "pause"
-  | "volume"
-  | "mute"
-  | "audio-track"
-  | "subtitles"
-  | "mic"
-  | "mic-off"
-  | "headphones"
-  | "headphones-off"
-  | "settings"
-  | "chevron"
-  | "link"
-  | "more"
-  | "enter"
-  | "leave"
-  | "seek"
-  | "film"
-  | "star"
-  | "sliders"
-  | "play-solid"
-  | "pause-solid"
-  | "pip"
-  | "pip-exit"
-  | "cast"
-  | "smile"
-  | "dice"
-  | "grid"
-  | "back"
-  | "reply"
-  | "sticker";
-
-const ICON_PATHS: Record<IconName, ReactElement> = {
-  chevron: <polyline points="9 6 15 12 9 18" />,
-  link: (
-    <>
-      <path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1" />
-      <path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1" />
-    </>
-  ),
-  more: (
-    <>
-      <circle cx="5" cy="12" r="1.2" />
-      <circle cx="12" cy="12" r="1.2" />
-      <circle cx="19" cy="12" r="1.2" />
-    </>
-  ),
-  enter: (
-    <>
-      <path d="M14 4h4a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4" />
-      <polyline points="10 8 14 12 10 16" />
-      <line x1="3" y1="12" x2="14" y2="12" />
-    </>
-  ),
-  leave: (
-    <>
-      <path d="M10 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h4" />
-      <polyline points="15 8 19 12 15 16" />
-      <line x1="8" y1="12" x2="19" y2="12" />
-    </>
-  ),
-  seek: (
-    <>
-      <polygon points="4 6 11 12 4 18 4 6" />
-      <polygon points="13 6 20 12 13 18 13 6" />
-    </>
-  ),
-  film: (
-    <>
-      <rect x="3" y="4" width="18" height="16" rx="2" />
-      <line x1="7" y1="4" x2="7" y2="20" />
-      <line x1="17" y1="4" x2="17" y2="20" />
-      <line x1="3" y1="12" x2="21" y2="12" />
-    </>
-  ),
-  star: <polygon points="12 3 14.8 9 21 9.6 16.3 13.8 17.7 20 12 16.8 6.3 20 7.7 13.8 3 9.6 9.2 9" />,
-  sliders: (
-    <>
-      <line x1="4" y1="7" x2="20" y2="7" />
-      <line x1="4" y1="17" x2="20" y2="17" />
-      <circle cx="9" cy="7" r="2.5" fill="var(--surface)" />
-      <circle cx="15" cy="17" r="2.5" fill="var(--surface)" />
-    </>
-  ),
-  "play-solid": <path d="M8 5.5v13a1 1 0 0 0 1.5.86l10.5-6.5a1 1 0 0 0 0-1.72L9.5 4.64A1 1 0 0 0 8 5.5z" />,
-  "pause-solid": (
-    <>
-      <rect x="6" y="4.5" width="4.2" height="15" rx="1.4" />
-      <rect x="13.8" y="4.5" width="4.2" height="15" rx="1.4" />
-    </>
-  ),
-  panel: (
-    <>
-      <rect x="3" y="4" width="18" height="16" rx="2" />
-      <line x1="15" y1="4" x2="15" y2="20" />
-    </>
-  ),
-  fullscreen: (
-    <>
-      <polyline points="4 9 4 4 9 4" />
-      <polyline points="20 9 20 4 15 4" />
-      <polyline points="4 15 4 20 9 20" />
-      <polyline points="20 15 20 20 15 20" />
-    </>
-  ),
-  "exit-fullscreen": (
-    <>
-      <polyline points="9 4 9 9 4 9" />
-      <polyline points="15 4 15 9 20 9" />
-      <polyline points="9 20 9 15 4 15" />
-      <polyline points="15 20 15 15 20 15" />
-    </>
-  ),
-  play: <polygon points="7 4 20 12 7 20 7 4" />,
-  mic: (
-    <>
-      <rect x="9" y="3" width="6" height="11" rx="3" />
-      <path d="M5 11a7 7 0 0 0 14 0" />
-      <line x1="12" y1="18" x2="12" y2="21" />
-    </>
-  ),
-  "mic-off": (
-    <>
-      <path d="M15 10V6a3 3 0 0 0-5.7-1.3" />
-      <path d="M9 9v2a3 3 0 0 0 4.6 2.5" />
-      <path d="M5 11a7 7 0 0 0 11.4 5.4" />
-      <path d="M19 11a7 7 0 0 1-.6 2.8" />
-      <line x1="12" y1="18" x2="12" y2="21" />
-      <line x1="3" y1="3" x2="21" y2="21" />
-    </>
-  ),
-  headphones: (
-    <>
-      <path d="M3 18v-6a9 9 0 0 1 18 0v6" />
-      <rect x="3" y="15" width="4" height="6" rx="1" />
-      <rect x="17" y="15" width="4" height="6" rx="1" />
-    </>
-  ),
-  "headphones-off": (
-    <>
-      <path d="M3 18v-6a9 9 0 0 1 15.4-6.4" />
-      <path d="M21 12v6" />
-      <rect x="3" y="15" width="4" height="6" rx="1" />
-      <rect x="17" y="15" width="4" height="6" rx="1" />
-      <line x1="3" y1="3" x2="21" y2="21" />
-    </>
-  ),
-  settings: (
-    <>
-      <circle cx="12" cy="12" r="3" />
-      <path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z" />
-    </>
-  ),
-  "audio-track": (
-    <>
-      <path d="M3 18v-6a9 9 0 0 1 18 0v6" />
-      <rect x="3" y="15" width="4" height="6" rx="1" />
-      <rect x="17" y="15" width="4" height="6" rx="1" />
-    </>
-  ),
-  subtitles: (
-    <>
-      <rect x="2" y="5" width="20" height="14" rx="2" />
-      <line x1="6" y1="11" x2="11" y2="11" />
-      <line x1="13" y1="11" x2="18" y2="11" />
-      <line x1="6" y1="15" x2="15" y2="15" />
-    </>
-  ),
-  pause: (
-    <>
-      <rect x="6" y="4" width="4" height="16" rx="1" />
-      <rect x="14" y="4" width="4" height="16" rx="1" />
-    </>
-  ),
-  volume: (
-    <>
-      <polygon points="4 9 8 9 13 5 13 19 8 15 4 15 4 9" />
-      <path d="M16.5 8.5a5 5 0 0 1 0 7" />
-      <path d="M19 6a8.5 8.5 0 0 1 0 12" />
-    </>
-  ),
-  mute: (
-    <>
-      <polygon points="4 9 8 9 13 5 13 19 8 15 4 15 4 9" />
-      <line x1="17" y1="9" x2="22" y2="14" />
-      <line x1="22" y1="9" x2="17" y2="14" />
-    </>
-  ),
-  folder: <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />,
-  screen: (
-    <>
-      <rect x="2" y="4" width="20" height="16" rx="2" />
-      <polygon points="10 9 15 12 10 15 10 9" />
-    </>
-  ),
-  crown: <path d="M3 18h18l-2-11-5 5-2-7-2 7-5-5z" />,
-  smile: (
-    <>
-      <circle cx="12" cy="12" r="9" />
-      <path d="M8.5 14a4 4 0 0 0 7 0" />
-      <line x1="9" y1="9.5" x2="9.01" y2="9.5" />
-      <line x1="15" y1="9.5" x2="15.01" y2="9.5" />
-    </>
-  ),
-  sticker: (
-    <>
-      <path d="M15 3H6a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3h7l8-8V6a3 3 0 0 0-3-3z" />
-      <path d="M13 21v-5a3 3 0 0 1 3-3h5" />
-    </>
-  ),
-  dice: (
-    <>
-      <rect x="3" y="3" width="18" height="18" rx="4" />
-      <line x1="8" y1="8" x2="8.01" y2="8" />
-      <line x1="16" y1="8" x2="16.01" y2="8" />
-      <line x1="12" y1="12" x2="12.01" y2="12" />
-      <line x1="8" y1="16" x2="8.01" y2="16" />
-      <line x1="16" y1="16" x2="16.01" y2="16" />
-    </>
-  ),
-  pip: (
-    <>
-      <rect x="2" y="4" width="20" height="16" rx="2" />
-      <rect x="12" y="12" width="7" height="5" rx="1" />
-    </>
-  ),
-  "pip-exit": (
-    <>
-      <rect x="2" y="4" width="20" height="16" rx="2" />
-      <polyline points="9 9 15 9 15 15" />
-      <line x1="15" y1="9" x2="8" y2="16" />
-    </>
-  ),
-  cast: (
-    <>
-      <path d="M2 8V6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-6" />
-      <path d="M2 12a9 9 0 0 1 8 8" />
-      <path d="M2 16a5 5 0 0 1 4 4" />
-      <line x1="2" y1="20" x2="2.01" y2="20" />
-    </>
-  ),
-  close: (
-    <>
-      <line x1="6" y1="6" x2="18" y2="18" />
-      <line x1="18" y1="6" x2="6" y2="18" />
-    </>
-  ),
-  send: (
-    <>
-      <line x1="5" y1="12" x2="19" y2="12" />
-      <polyline points="13 6 19 12 13 18" />
-    </>
-  ),
-  reply: (
-    <>
-      <polyline points="9 7 4 12 9 17" />
-      <path d="M4 12h10a6 6 0 0 1 6 6v1" />
-    </>
-  ),
-  grid: (
-    <>
-      <rect x="4" y="4" width="7" height="7" rx="2" />
-      <rect x="13" y="4" width="7" height="7" rx="2" />
-      <rect x="4" y="13" width="7" height="7" rx="2" />
-      <rect x="13" y="13" width="7" height="7" rx="2" />
-    </>
-  ),
-  back: (
-    <>
-      <line x1="19" y1="12" x2="5" y2="12" />
-      <polyline points="11 6 5 12 11 18" />
-    </>
-  ),
-};
-
-function Icon({
-  name,
-  size = 16,
-  label,
-  accent = false,
-}: {
-  name: IconName;
-  size?: number;
-  label?: string;
-  accent?: boolean;
-}) {
-  // Значки play/pause и «⋯» залиты, остальные — контурные.
-  const solid = name.endsWith("-solid") || name === "more" || name === "seek" || name === "star";
-  return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill={solid ? "currentColor" : "none"}
-      stroke={solid ? "none" : accent ? "var(--accent)" : "currentColor"}
-      strokeWidth={1.8}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      role={label ? "img" : undefined}
-      aria-label={label}
-      aria-hidden={label ? undefined : true}
-    >
-      {ICON_PATHS[name]}
-    </svg>
   );
 }

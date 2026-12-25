@@ -1,7 +1,7 @@
-import { ReactNode, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { LoginArt, LogsButton } from "./App";
+
 
 /** Что из плеера уже есть на компьютере (команда `player_tools`). */
 type ToolsStatus = { mpv: boolean; ytdlp: boolean };
@@ -9,7 +9,7 @@ type ToolsStatus = { mpv: boolean; ytdlp: boolean };
 /** Ход установки (событие `player-setup` из tools.rs). */
 type Progress = { stage: "mpv" | "yt-dlp" | "unpack"; done: number; total: number | null };
 
-type State = "checking" | "ready" | "installing" | "failed";
+type State = "idle" | "ready" | "installing" | "failed";
 
 const STAGE_NAMES: Record<Progress["stage"], string> = {
   mpv: "Скачиваю плеер mpv",
@@ -21,93 +21,55 @@ function megabytes(bytes: number): string {
   return (bytes / (1024 * 1024)).toFixed(bytes < 10 * 1024 * 1024 ? 1 : 0);
 }
 
-/**
- * Пока на компьютере нет mpv и yt-dlp (их нет в установщике, чтобы он был
- * маленьким), показывает экран «Готовлю плеер» и скачивает их. Потом —
- * обычный интерфейс.
- */
-export default function PlayerSetup({ children }: { children: ReactNode }) {
-  const [state, setState] = useState<State>("checking");
+/** Устанавливаем инструменты только в кинозале. Голос и чат остаются доступны. */
+export default function usePlayerSetup(wanted: boolean) {
+  const [state, setState] = useState<State>("idle");
   const [progress, setProgress] = useState<Progress | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const started = useRef(false);
+  const [error, setError] = useState("");
+  const busy = useRef(false);
 
-  async function install() {
-    setState("installing");
-    setError(null);
+  async function prepare() {
+    if (busy.current) return;
+    busy.current = true;
     setProgress(null);
-    const unlisten = await listen<Progress>("player-setup", (e) => setProgress(e.payload));
+    setState("installing");
+    let unlisten: (() => void) | undefined;
     try {
-      await invoke("player_setup");
+      const tools = await invoke<ToolsStatus>("player_tools");
+      if (!tools.mpv || !tools.ytdlp) {
+        unlisten = await listen<Progress>("player-setup", (e) => setProgress(e.payload));
+        await invoke("player_setup");
+        await invoke("player_ready");
+      }
       setState("ready");
     } catch (e) {
       setError(String(e));
       setState("failed");
     } finally {
-      unlisten();
+      unlisten?.();
+      busy.current = false;
     }
   }
 
   useEffect(() => {
-    // В режиме разработки React вызывает эффект дважды — проверяем один раз.
-    if (started.current) return;
-    started.current = true;
-    invoke<ToolsStatus>("player_tools")
-      .then((s) => (s.mpv && s.ytdlp ? setState("ready") : install()))
-      .catch(() => install());
-  }, []);
+    if (wanted && state === "idle") void prepare();
+  }, [wanted, state]);
 
-  if (state === "ready") return <>{children}</>;
-  if (state === "checking") return null;
-
-  const percent =
-    progress && progress.total ? Math.min(100, Math.round((progress.done / progress.total) * 100)) : null;
-
+  if (!wanted || state === "ready") return null;
   return (
-    <main className="login">
-      <LoginArt />
-      <div className="login-side">
-        <div className="login-form setup">
-          <h1>Готовлю плеер</h1>
-          <p className="muted">
-            Первый запуск: скачиваю плеер mpv и yt-dlp, около 60 МБ. Это нужно один раз — дальше
-            BrotherHub будет открываться сразу.
-          </p>
-
-          {state === "installing" && (
-            <div className="setup-progress">
-              <div className="setup-stage">
-                <span>{progress ? STAGE_NAMES[progress.stage] : "Подключаюсь…"}</span>
-                {progress && progress.stage !== "unpack" && progress.done > 0 && (
-                  <span className="muted">
-                    {megabytes(progress.done)}
-                    {progress.total ? ` из ${megabytes(progress.total)}` : ""} МБ
-                  </span>
-                )}
-              </div>
-              <div
-                className={`setup-bar${percent === null ? " indeterminate" : ""}`}
-                role="progressbar"
-                aria-valuemin={0}
-                aria-valuemax={100}
-                aria-valuenow={percent ?? undefined}
-              >
-                <span style={percent === null ? undefined : { width: `${percent}%` }} />
-              </div>
-            </div>
-          )}
-
-          {state === "failed" && (
-            <>
-              <p className="error">{error}</p>
-              <button type="button" className="primary" onClick={install}>
-                Повторить
-              </button>
-              <LogsButton />
-            </>
-          )}
-        </div>
-      </div>
-    </main>
+    <div className="notice setup-compact" role="status">
+      {state === "failed" ? (
+        <>
+          <span>Не удалось подготовить плеер. {error}</span>
+          <button className="quiet" onClick={prepare}>Повторить</button>
+        </>
+      ) : (
+        <span>
+          {progress ? STAGE_NAMES[progress.stage] : "Готовлю плеер…"}
+          {progress && progress.stage !== "unpack" && progress.done > 0 &&
+            ` · ${megabytes(progress.done)}${progress.total ? " из " + megabytes(progress.total) : ""} МБ`}
+        </span>
+      )}
+    </div>
   );
 }

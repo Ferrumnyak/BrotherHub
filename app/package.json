@@ -1,13 +1,15 @@
 {
   "name": "brotherwatch-app",
   "private": true,
-  "version": "0.6.0",
+  "version": "0.6.1",
   "type": "module",
   "scripts": {
+    "test": "node --test tests/*.test.cjs",
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
+    "build:voice": "tauri build --config src-tauri/tauri.voice.conf.json --no-bundle",
     "bundle": "tauri build --config src-tauri/tauri.bundle.json"
   },
   "dependencies": {

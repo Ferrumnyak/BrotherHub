@@ -18,12 +18,18 @@ import {
   type RemoteTrack,
   type RemoteVideoTrack,
 } from "livekit-client";
-import { PROCESSOR_NAME, RnnoiseProcessor, type NoiseMode } from "./noise";
+import { MicProcessor, type NoiseMode } from "./noise";
 import { isTv } from "./tv";
 import { prepareRemoteMic, remoteMicActive, remoteMicTrack } from "./remoteMic";
 
 /** Чужая трансляция экрана. */
 export type ScreenShare = { identity: string; track: RemoteVideoTrack };
+export const SHARE_MODES = {
+  economy: { label: "720p · 15 кадров/с", height: 720, fps: 15, bitrate: 1_000_000 },
+  standard: { label: "720p · 30 кадров/с", height: 720, fps: 30, bitrate: 2_000_000 },
+  high: { label: "1080p · 30 кадров/с", height: 1080, fps: 30, bitrate: 5_000_000 },
+};
+export type ShareMode = keyof typeof SHARE_MODES;
 
 // Кто говорит, определяем сами по громкости звука, а не по сообщениям
 // сервера LiveKit: сервер сглаживает их и присылает с заметной задержкой.
@@ -44,6 +50,9 @@ export interface VoiceCallbacks {
   onSpeakers(identities: Set<string>): void;
   /** Ошибка, не обрывающая соединение (например, нет доступа к микрофону). */
   onError(message: string): void;
+  onMicError(message: string | null): void;
+  onNetwork(state: "ok" | "weak" | "reconnecting"): void;
+  onOffer(owner: string | null, watching: boolean): void;
   /** Чья трансляция экрана сейчас показывается (последняя начатая), или `null`. */
   onScreenShare(share: ScreenShare | null): void;
   /** Показываю ли я свой экран. */
@@ -61,13 +70,18 @@ export class VoiceClient {
   private serverSpeakers = new Set<string>();
   private speaking = new Set<string>();
   private poll: number | null = null;
-  /** Чужие трансляции по порядку начала (последняя — та, что на экране). */
-  private shares: ScreenShare[] = [];
+  /** Получаем только выбранную трансляцию и только с согласия зрителя. */
+  private owner: string | null = null;
+  private watching = false;
+  private shareVolume = 1;
+  private generation = 0;
+  private micQueue = Promise.resolve();
   /** Мои дорожки трансляции, пока показываю экран. */
   private myShare: MediaStreamTrack[] = [];
 
   /** Шумоподавление: обычное (браузера) или сильное (RNNoise). */
   private noise: NoiseMode = "strong";
+  private threshold: number | null = null;
   /** Аудиоконтекст для RNNoise: 48 кГц — частота, на которой она обучена. */
   private noiseCtx: AudioContext | null = null;
 
@@ -77,8 +91,9 @@ export class VoiceClient {
   constructor(private cb: VoiceCallbacks) {}
 
   /** Сменить шумоподавление (сразу, если микрофон уже включён). */
-  async setNoise(mode: NoiseMode) {
+  async setNoise(mode: NoiseMode, threshold: number | null) {
     this.noise = mode;
+    this.threshold = threshold;
     await this.applyNoise();
   }
 
@@ -87,19 +102,22 @@ export class VoiceClient {
     const track = pub?.track as LocalAudioTrack | undefined;
     // ТВ: звук пульта уже очищен самим пультом (как у голосового поиска).
     if (!track || isTv()) return;
-    const active = track.getProcessor()?.name === PROCESSOR_NAME;
+    const active = track.getProcessor();
+    const { noise, threshold } = this;
+    if (active instanceof MicProcessor && active.mode === noise && active.threshold === threshold) return;
     try {
-      if (this.noise === "strong" && !active) {
+      if (noise === "strong" || threshold !== null) {
         this.noiseCtx ??= new AudioContext({ sampleRate: 48000 });
         await track.setAudioContext(this.noiseCtx);
-        await track.setProcessor(new RnnoiseProcessor());
-        await this.wakeNoise();
-      } else if (this.noise !== "strong" && active) {
+        await track.setProcessor(new MicProcessor(noise, threshold));
+        void this.wakeNoise();
+      } else if (active) {
         await track.stopProcessor();
       }
+      const me = this.room?.localParticipant;
+      if (me?.getTrackPublication(Track.Source.Microphone)?.track === track) this.addMeter(me.identity, track);
     } catch (err) {
-      // Не завелось — говорим с обычным шумоподавлением, но сообщаем.
-      this.cb.onError(`Сильное шумоподавление не включилось: ${err}`);
+      this.cb.onError(`Не удалось включить обработку звука. Работает обычный микрофон. ${err}`);
     }
   }
 
@@ -119,8 +137,9 @@ export class VoiceClient {
       }
     }
     invoke("ui_log", { message: `голос: шумоподавление, звук ${ctx.state}` }).catch(() => {});
-    if (ctx.state !== "running" && !this.wakeArmed) {
+    if (ctx === this.noiseCtx && ctx.state !== "running" && !this.wakeArmed) {
       this.wakeArmed = true;
+      this.wakeAbort = new AbortController();
       const wake = () => {
         ctx.resume().then(() => {
           if (ctx.state !== "running") return;
@@ -130,19 +149,24 @@ export class VoiceClient {
           invoke("ui_log", { message: "голос: звук шумоподавления проснулся" }).catch(() => {});
         }).catch(() => {});
       };
-      window.addEventListener("keydown", wake, true);
-      window.addEventListener("pointerdown", wake, true);
+      const options = { capture: true, signal: this.wakeAbort.signal };
+      window.addEventListener("keydown", wake, options);
+      window.addEventListener("pointerdown", wake, options);
     }
   }
 
   private wakeArmed = false;
+  private wakeAbort?: AbortController;
 
   get connected(): boolean {
     return this.room !== null;
   }
 
   async connect(url: string, token: string, micDeviceId?: string) {
-    await this.disconnect();
+    const closed = this.disconnect();
+    const generation = this.generation;
+    await closed;
+    if (generation !== this.generation) return;
 
     const room = new Room({
       // ТВ: голоса друзей — через Web Audio. Иначе WebView играет их как
@@ -164,15 +188,32 @@ export class VoiceClient {
     // ТВ: микрофон — пульт; звук для него готовим заранее.
     if (isTv()) prepareRemoteMic().catch(() => {});
 
+    // Звук участников нужен сразу, а изображение и звук экрана — по запросу.
+    const refresh = () => this.updateSubscriptions(room);
+    room.on(RoomEvent.TrackPublished, refresh);
+    room.on(RoomEvent.TrackUnpublished, refresh);
+    room.on(RoomEvent.ParticipantDisconnected, refresh);
+    room.on(RoomEvent.Reconnecting, () => {
+      if (this.room === room) this.cb.onNetwork("reconnecting");
+    });
+    room.on(RoomEvent.Reconnected, () => {
+      if (this.room !== room) return;
+      this.cb.onNetwork("ok");
+      refresh();
+    });
+    room.on(RoomEvent.ConnectionQualityChanged, (quality, p) => {
+      if (this.room === room && p === room.localParticipant) {
+        this.cb.onNetwork(quality === "poor" || quality === "lost" ? "weak" : "ok");
+      }
+    });
     room.on(
       RoomEvent.TrackSubscribed,
       (track: RemoteTrack, _publication: unknown, participant: RemoteParticipant) => {
+        if (this.room !== room) return;
         if (track.source === Track.Source.ScreenShare && track.kind === Track.Kind.Video) {
-          this.shares = [
-            ...this.shares.filter((s) => s.identity !== participant.identity),
-            { identity: participant.identity, track: track as RemoteVideoTrack },
-          ];
-          this.emitShare();
+          if (this.watching && this.owner === participant.identity) {
+            this.cb.onScreenShare({ identity: participant.identity, track: track as RemoteVideoTrack });
+          }
           return;
         }
         if (track.kind !== Track.Kind.Audio) return;
@@ -189,31 +230,33 @@ export class VoiceClient {
       RoomEvent.TrackUnsubscribed,
       (track: RemoteTrack, _publication: unknown, participant: RemoteParticipant) => {
         if (track.source === Track.Source.ScreenShare && track.kind === Track.Kind.Video) {
-          this.shares = this.shares.filter((s) => s.track !== track);
-          this.emitShare();
+          if (this.room === room && this.owner === participant.identity) this.cb.onScreenShare(null);
           return;
         }
         track.detach().forEach((el) => el.remove());
         // Звук трансляции — не голос: кольцо «говорит» от него не зависит.
-        if (track.kind === Track.Kind.Audio && track.source === Track.Source.Microphone) {
+        if (this.room === room && track.kind === Track.Kind.Audio && track.source === Track.Source.Microphone) {
           this.removeMeter(participant.identity);
         }
       },
     );
     // Свой микрофон: кольцо загорается сразу, как начинаешь говорить.
     room.on(RoomEvent.LocalTrackPublished, (pub: LocalTrackPublication) => {
+      if (this.room !== room) return;
       if (pub.source === Track.Source.Microphone && pub.track) {
         this.addMeter(room.localParticipant.identity, pub.track as LocalAudioTrack);
         this.applyNoise();
       }
     });
     room.on(RoomEvent.LocalTrackUnpublished, (pub: LocalTrackPublication) => {
+      if (this.room !== room) return;
       if (pub.source === Track.Source.Microphone) {
         this.removeMeter(room.localParticipant.identity);
       }
     });
     room.on(RoomEvent.ParticipantConnected, (p: RemoteParticipant) => this.applyVolume(p));
     room.on(RoomEvent.ActiveSpeakersChanged, (speakers: Participant[]) => {
+      if (this.room !== room) return;
       this.serverSpeakers = new Set(speakers.map((p) => p.identity));
       this.updateSpeakers();
     });
@@ -226,28 +269,40 @@ export class VoiceClient {
       this.cb.onStatus("off");
     });
 
-    if (this.poll === null) {
-      this.poll = window.setInterval(() => this.updateSpeakers(), SPEAK_POLL_MS);
-    }
-
     this.cb.onStatus("connecting");
     try {
-      await room.connect(url, token);
+      await room.connect(url, token, { autoSubscribe: false });
+      if (this.room !== room) return;
+      refresh();
+      document.addEventListener("visibilitychange", this.scheduleMeters);
+      this.scheduleMeters();
       await room.startAudio();
       if (this.room === room) this.cb.onStatus("connected");
     } catch (err) {
-      if (this.room === room) this.room = null;
+      if (this.generation !== generation) return;
+      this.room = null;
+      this.stopMeters();
+      this.dropShares();
+      void room.disconnect().catch(() => {});
       this.cb.onStatus("error", `Не удалось подключиться к голосу: ${err}`);
     }
   }
 
   async disconnect() {
+    this.generation++;
+    this.micQueue = Promise.resolve();
     const room = this.room;
     this.room = null;
     this.micOn = false;
     this.remotePub = null;
     this.stopMeters();
     this.dropShares();
+    this.cb.onNetwork("ok");
+    this.cb.onMicError(null);
+    this.wakeAbort?.abort();
+    this.wakeArmed = false;
+    void this.noiseCtx?.close().catch(() => {});
+    this.noiseCtx = null;
     if (room) await room.disconnect();
   }
 
@@ -257,15 +312,16 @@ export class VoiceClient {
    * Показать свой экран или окно вместе со звуком. Windows покажет окно
    * выбора, что именно показывать.
    */
-  async startScreenShare() {
+  async startScreenShare(mode: ShareMode) {
     const room = this.room;
-    if (!room || this.myShare.length > 0) return;
+    if (!room || this.myShare.length > 0 || this.owner) return;
+    const { height, fps, bitrate } = SHARE_MODES[mode];
     let stream: MediaStream;
     try {
       // Нестандартные поля Chromium (WebView2 — это он): звук всей системы,
       // без звука самого BrotherHub — иначе друзья услышат себя.
       stream = await navigator.mediaDevices.getDisplayMedia({
-        video: { frameRate: { ideal: 30, max: 30 }, width: { max: 1920 }, height: { max: 1080 } },
+        video: { frameRate: { ideal: fps, max: fps }, width: { max: height * 16 / 9 }, height: { max: height } },
         audio: {
           echoCancellation: false,
           noiseSuppression: false,
@@ -286,7 +342,7 @@ export class VoiceClient {
       }
       return;
     }
-    if (this.room !== room) {
+    if (this.room !== room || this.owner) {
       stream.getTracks().forEach((t) => t.stop());
       return;
     }
@@ -314,7 +370,7 @@ export class VoiceClient {
       if (video) {
         await room.localParticipant.publishTrack(video, {
           source: Track.Source.ScreenShare,
-          screenShareEncoding: { maxBitrate: 5_000_000, maxFramerate: 30 },
+          screenShareEncoding: { maxBitrate: bitrate, maxFramerate: fps },
           degradationPreference: "maintain-framerate",
           simulcast: false,
         });
@@ -327,8 +383,8 @@ export class VoiceClient {
           red: false,
           audioPreset: { maxBitrate: 128_000 },
         });
-      } else {
-        this.cb.onError("Экран показывается без звука: Windows не дал захватить звук.");
+      } else if (surface !== "monitor") {
+        this.cb.onError("Окно показывается без звука. Проверь выбор источника звука.");
       }
       // Если браузер не умеет исключать собственный звук, в трансляцию
       // попадают и голоса из чата, и звук самой трансляции у соседних
@@ -362,15 +418,41 @@ export class VoiceClient {
     this.cb.onLocalScreenShare(false);
   }
 
-  private emitShare() {
-    this.cb.onScreenShare(this.shares[this.shares.length - 1] ?? null);
+  watchScreen(watch: boolean) {
+    if (!this.room || !this.owner) return;
+    this.watching = watch;
+    this.cb.onOffer(this.owner, watch);
+    if (!watch) this.cb.onScreenShare(null);
+    this.updateSubscriptions(this.room);
+  }
+
+  private updateSubscriptions(room: Room) {
+    if (this.room !== room) return;
+    const peers = [...room.remoteParticipants.values()];
+    const owner = peers.find((p) => p.getTrackPublication(Track.Source.ScreenShare))?.identity ?? null;
+    if (owner !== this.owner) {
+      this.owner = owner;
+      this.watching = false;
+      this.cb.onScreenShare(null);
+      this.cb.onOffer(owner, false);
+    }
+    for (const p of peers) {
+      const watch = this.watching && owner === p.identity;
+      for (const pub of p.trackPublications.values()) {
+        const desired = pub.source === Track.Source.Microphone ||
+          (watch && (pub.source === Track.Source.ScreenShare || pub.source === Track.Source.ScreenShareAudio));
+        if (pub.isDesired !== desired) pub.setSubscribed(desired);
+      }
+    }
   }
 
   private dropShares() {
     this.myShare.forEach((t) => t.stop());
     if (this.myShare.length > 0) this.cb.onLocalScreenShare(false);
     this.myShare = [];
-    this.shares = [];
+    this.owner = null;
+    this.watching = false;
+    this.cb.onOffer(null, false);
     this.cb.onScreenShare(null);
   }
 
@@ -399,7 +481,14 @@ export class VoiceClient {
     meter.cleanup().catch(() => {});
   }
 
+  private scheduleMeters = () => {
+    if (this.poll !== null) window.clearInterval(this.poll);
+    this.poll = document.hidden ? null : window.setInterval(() => this.updateSpeakers(), SPEAK_POLL_MS);
+    this.updateSpeakers();
+  };
+
   private stopMeters() {
+    document.removeEventListener("visibilitychange", this.scheduleMeters);
     [...this.meters.keys()].forEach((id) => this.removeMeter(id));
     if (this.poll !== null) {
       window.clearInterval(this.poll);
@@ -411,6 +500,7 @@ export class VoiceClient {
   }
 
   private updateSpeakers() {
+    if (document.hidden) return;
     const now = performance.now();
     const next = new Set<string>();
     this.meters.forEach((meter, id) => {
@@ -440,20 +530,29 @@ export class VoiceClient {
       await this.setRemoteMic(room, on);
       return;
     }
-    try {
-      await room.localParticipant.setMicrophoneEnabled(on);
-      if (on) await this.wakeNoise();
-    } catch (err) {
-      this.micOn = false;
-      const text = String(err);
-      this.cb.onError(
-        text.includes("NotAllowed") || text.includes("Permission")
-          ? "Нет доступа к микрофону — разреши его приложению в настройках Windows"
-          : text.includes("NotFound")
-            ? "Микрофон не найден"
-            : `Микрофон: ${text}`,
-      );
-    }
+    // При быстром отпускании PTT включение ещё может ждать разрешения.
+    // Сохраняем порядок, но не открываем микрофон для уже отменённых нажатий.
+    this.micQueue = this.micQueue.then(async () => {
+      if (this.room !== room || (on && !this.micOn)) return;
+      try {
+        await room.localParticipant.setMicrophoneEnabled(on);
+        if (this.room !== room) return;
+        if (on) {
+          this.cb.onMicError(null);
+          void this.wakeNoise();
+        }
+      } catch (err) {
+        if (this.room !== room) return;
+        if (!on) room.localParticipant.getTrackPublication(Track.Source.Microphone)?.track?.stop();
+        if (this.micOn !== on) return;
+        this.micOn = false;
+        const text = String(err);
+        this.cb.onMicError(/NotAllowed|Permission/.test(text)
+          ? "Разреши доступ к микрофону в настройках системы"
+          : text.includes("NotFound") ? "Микрофон не найден" : `Микрофон: ${text}`);
+      }
+    });
+    await this.micQueue;
   }
 
   /**
@@ -507,8 +606,24 @@ export class VoiceClient {
     }
   }
 
+  async switchOutput(deviceId: string) {
+    try {
+      await this.room?.switchActiveDevice("audiooutput", deviceId);
+      return true;
+    } catch {
+      this.cb.onError("Не удалось выбрать наушники или динамики. Проверь устройство в системе.");
+      return false;
+    }
+  }
+
   private applyVolume(p: RemoteParticipant) {
     p.setVolume(this.deafened ? 0 : (this.volumes.get(p.identity) ?? 1));
+    p.setVolume(this.deafened ? 0 : this.shareVolume, Track.Source.ScreenShareAudio);
+  }
+
+  setShareVolume(value: number) {
+    this.shareVolume = value;
+    this.room?.remoteParticipants.forEach((p) => this.applyVolume(p));
   }
 }
 
@@ -519,6 +634,11 @@ export async function listMicrophones(): Promise<MediaDeviceInfo[]> {
   } catch {
     return [];
   }
+}
+
+export async function listOutputs(): Promise<MediaDeviceInfo[]> {
+  if (!("setSinkId" in HTMLMediaElement.prototype)) return [];
+  return Room.getLocalDevices("audiooutput", false).catch(() => []);
 }
 
 // ----- Название кнопки «нажми и говори» -----

@@ -1,9 +1,7 @@
 //! «Нажми и говори»: глобальная клавиша или кнопка мыши.
 //!
-//! На Windows ставятся низкоуровневые хуки клавиатуры и мыши
-//! (`WH_KEYBOARD_LL`, `WH_MOUSE_LL`), как в Discord: клавиша работает,
-//! даже когда активно другое окно, и при этом не «съедается» — нажатие
-//! доходит до остальных программ как обычно.
+//! На Windows клавишу назначают в окне настроек. В фоне проверяем
+//! состояние только выбранной клавиши. Кнопки мыши — через WH_MOUSE_LL.
 //!
 //! Код кнопки: для клавиатуры — virtual-key code Windows, для мыши —
 //! `0x1_0000 | номер` (3 — средняя, 4 и 5 — боковые).
@@ -14,15 +12,106 @@
 //! Так же работает и клавиша «вкл/выкл микрофон» (для режима «всегда включён»).
 //!
 //! События для интерфейса:
-//! - `ptt` — `true`/`false`: кнопка нажата/отпущена;
+//! - `ptt` — включить/выключить передачу голоса с учётом задержки;
 //! - `mute-toggle` — нажата клавиша включения/выключения микрофона;
 //! - `ptt-captured` — код кнопки, нажатой в режиме назначения.
 
-use tauri::AppHandle;
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+use tauri::{AppHandle, Emitter};
+
+static APP: OnceLock<AppHandle> = OnceLock::new();
+
+fn emit<T: serde::Serialize + Clone>(event: &str, payload: T) {
+    if let Some(app) = APP.get() {
+        let _ = app.emit(event, payload);
+    }
+}
+
+const MAX_DELAY_MS: u32 = 2_000;
+
+#[derive(Default)]
+struct PushToTalk {
+    delay_ms: u32,
+    transmitting: bool,
+    revision: u64,
+}
+
+#[derive(Debug, PartialEq)]
+enum Action {
+    Notify(bool),
+    Wait { ms: u32, revision: u64 },
+    None,
+}
+
+impl PushToTalk {
+    fn button(&mut self, down: bool) -> Action {
+        self.revision = self.revision.wrapping_add(1);
+        if !down && self.transmitting && self.delay_ms > 0 {
+            return Action::Wait {
+                ms: self.delay_ms,
+                revision: self.revision,
+            };
+        }
+        if self.transmitting == down {
+            return Action::None;
+        }
+        self.transmitting = down;
+        Action::Notify(down)
+    }
+
+    fn finish(&mut self, revision: u64) -> bool {
+        self.revision == revision && std::mem::take(&mut self.transmitting)
+    }
+
+    fn reset(&mut self) -> bool {
+        self.revision = self.revision.wrapping_add(1);
+        std::mem::take(&mut self.transmitting)
+    }
+}
+
+static PTT: Mutex<PushToTalk> = Mutex::new(PushToTalk {
+    delay_ms: 0,
+    transmitting: false,
+    revision: 0,
+});
+
+// Таймер работает вне WebView, даже когда окно свёрнуто. Новое нажатие
+// отменяет предыдущий таймер, не прерывая текущую передачу.
+fn button(down: bool) {
+    let mut state = PTT.lock().unwrap();
+    match state.button(down) {
+        Action::Notify(on) => emit("ptt", on),
+        Action::Wait { ms, revision } => {
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(ms.into())).await;
+                let mut state = PTT.lock().unwrap();
+                if state.finish(revision) {
+                    emit("ptt", false);
+                }
+            });
+        }
+        Action::None => {}
+    }
+}
+
+fn reset() {
+    let mut state = PTT.lock().unwrap();
+    if state.reset() {
+        emit("ptt", false);
+    }
+}
+
+#[tauri::command]
+pub fn ptt_set_delay(ms: u32) {
+    PTT.lock().unwrap().delay_ms = ms.min(MAX_DELAY_MS);
+}
 
 #[tauri::command]
 pub fn ptt_set_key(app: AppHandle, key: Option<u32>) {
     imp::set_key(&app, key);
+    // Включая случай, когда кнопка уже отпущена, но таймер ещё идёт.
+    reset();
 }
 
 /// Клавиша «вкл/выкл микрофон» (`None` — нет).
@@ -37,25 +126,109 @@ pub fn ptt_capture(app: AppHandle, enabled: bool) {
     imp::capture(&app, enabled);
 }
 
+#[cfg(test)]
+mod delay_tests {
+    use super::*;
+
+    fn release(ptt: &mut PushToTalk, expected_ms: u32) -> u64 {
+        let Action::Wait { ms, revision } = ptt.button(false) else {
+            panic!("expected delayed release");
+        };
+        assert_eq!(ms, expected_ms);
+        assert!(ptt.transmitting);
+        revision
+    }
+
+    #[test]
+    fn release_is_immediate_by_default() {
+        let mut ptt = PushToTalk::default();
+        assert_eq!(ptt.button(true), Action::Notify(true));
+        assert_eq!(ptt.button(false), Action::Notify(false));
+        assert!(!ptt.transmitting);
+    }
+
+    #[test]
+    fn native_timer_stops_transmission_without_webview_events() {
+        ptt_set_delay(MAX_DELAY_MS + 1);
+        assert_eq!(PTT.lock().unwrap().delay_ms, MAX_DELAY_MS);
+        ptt_set_delay(80);
+        button(true);
+        let start = std::time::Instant::now();
+        button(false);
+        while PTT.lock().unwrap().transmitting {
+            assert!(start.elapsed() < Duration::from_secs(3), "timer did not fire");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(start.elapsed() >= Duration::from_millis(80));
+        ptt_set_delay(0);
+    }
+
+    #[test]
+    fn delay_applies_on_release_and_finishes_once() {
+        let mut ptt = PushToTalk::default();
+        assert_eq!(ptt.button(true), Action::Notify(true));
+        ptt.delay_ms = 275;
+        let timer = release(&mut ptt, 275);
+        assert!(ptt.finish(timer));
+        assert!(!ptt.transmitting);
+        assert!(!ptt.finish(timer));
+    }
+
+    #[test]
+    fn pressing_again_invalidates_previous_timers_without_a_gap() {
+        let mut ptt = PushToTalk {
+            delay_ms: 200,
+            ..Default::default()
+        };
+        ptt.button(true);
+        let first = release(&mut ptt, 200);
+        assert_eq!(ptt.button(true), Action::None);
+        assert!(!ptt.finish(first));
+        assert!(ptt.transmitting);
+        let second = release(&mut ptt, 200);
+        assert_eq!(ptt.button(true), Action::None);
+        let last = release(&mut ptt, 200);
+        assert!(!ptt.finish(second));
+        assert!(ptt.finish(last));
+    }
+
+    #[test]
+    fn reset_mutes_immediately_and_old_timer_cannot_mute_a_new_press() {
+        let mut ptt = PushToTalk {
+            delay_ms: MAX_DELAY_MS,
+            ..Default::default()
+        };
+        ptt.button(true);
+        let timer = release(&mut ptt, MAX_DELAY_MS);
+        assert!(ptt.reset());
+        assert!(!ptt.transmitting);
+        assert_eq!(ptt.button(true), Action::Notify(true));
+        assert!(!ptt.finish(timer));
+        ptt.delay_ms = 0;
+        assert_eq!(ptt.button(false), Action::Notify(false));
+    }
+}
+
 #[cfg(windows)]
 mod imp {
     use std::sync::{
         atomic::{AtomicBool, AtomicU32, Ordering},
-        OnceLock,
+        Condvar, Mutex, OnceLock,
     };
+    use std::time::Duration;
 
-    use tauri::{AppHandle, Emitter};
+    use super::{emit, APP};
+    use tauri::AppHandle;
     use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, GetMessageW, SetWindowsHookExW, TranslateMessage,
-        KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP,
-        WM_MBUTTONDOWN, WM_MBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
+        MSG, MSLLHOOKSTRUCT, WH_MOUSE_LL, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
     };
 
     const MOUSE: u32 = 0x1_0000;
 
-    static APP: OnceLock<AppHandle> = OnceLock::new();
     static HOOKS: OnceLock<()> = OnceLock::new();
     /// Назначенная кнопка (0 — режим выключен).
     static KEY: AtomicU32 = AtomicU32::new(0);
@@ -65,34 +238,101 @@ mod imp {
     static MUTE_KEY: AtomicU32 = AtomicU32::new(0);
     static MUTE_DOWN: AtomicBool = AtomicBool::new(false);
 
+    #[derive(Default)]
+    struct Keyboard {
+        talk: u32,
+        mute: u32,
+        talk_down: bool,
+        mute_down: bool,
+        armed: bool,
+    }
+
+    impl Keyboard {
+        fn assign(&mut self, talk: bool, code: u32) -> bool {
+            let key = if talk { &mut self.talk } else { &mut self.mute };
+            *key = if (8..=254).contains(&code) { code } else { 0 };
+            // Сначала дождаться отпускания кнопки, которой закончили назначение.
+            self.armed = false;
+            self.mute_down = false;
+            std::mem::take(&mut self.talk_down)
+        }
+
+        fn sample(&mut self, talk: bool, mute: bool) -> (Option<bool>, bool) {
+            if !self.armed {
+                self.armed = !talk && !mute;
+                return (None, false);
+            }
+            let ptt = (talk != self.talk_down).then_some(talk);
+            let toggle = mute && !self.mute_down;
+            self.talk_down = talk;
+            self.mute_down = mute;
+            (ptt, toggle)
+        }
+    }
+
+    static KEYBOARD: OnceLock<(Mutex<Keyboard>, Condvar)> = OnceLock::new();
+
+    fn assign_keyboard(talk: bool, key: u32) {
+        let (state, wake) = KEYBOARD.get_or_init(|| {
+            std::thread::spawn(|| {
+                let (state, wake) = KEYBOARD.wait();
+                let mut keys = state.lock().unwrap();
+                loop {
+                    while keys.talk == 0 && keys.mute == 0 {
+                        keys = wake.wait(keys).unwrap();
+                    }
+                    let down = |code: u32| code != 0 && unsafe { GetAsyncKeyState(code as i32) < 0 };
+                    let (talk, mute) = (down(keys.talk), down(keys.mute));
+                    let (ptt, toggle) = keys.sample(talk, mute);
+                    if let Some(pressed) = ptt {
+                        super::button(pressed);
+                    }
+                    if toggle {
+                        emit("mute-toggle", ());
+                    }
+                    keys = wake.wait_timeout(keys, Duration::from_millis(12)).unwrap().0;
+                }
+            });
+            (Mutex::new(Keyboard::default()), Condvar::new())
+        });
+        if state.lock().unwrap().assign(talk, key) {
+            super::reset();
+        }
+        wake.notify_one();
+    }
+
     pub fn set_mute_key(app: &AppHandle, key: Option<u32>) {
-        start(app);
+        init(app, key.is_some_and(|k| k >= MOUSE));
+        assign_keyboard(false, key.unwrap_or(0));
         MUTE_KEY.store(key.unwrap_or(0), Ordering::SeqCst);
         MUTE_DOWN.store(false, Ordering::SeqCst);
     }
 
     pub fn set_key(app: &AppHandle, key: Option<u32>) {
-        start(app);
+        init(app, key.is_some_and(|k| k >= MOUSE));
+        assign_keyboard(true, key.unwrap_or(0));
         KEY.store(key.unwrap_or(0), Ordering::SeqCst);
         // Сменили кнопку, пока старая зажата, — «отпускаем».
-        if PRESSED.swap(false, Ordering::SeqCst) {
-            emit("ptt", false);
-        }
+        PRESSED.store(false, Ordering::SeqCst);
     }
 
     pub fn capture(app: &AppHandle, enabled: bool) {
-        start(app);
+        init(app, enabled);
         CAPTURE.store(enabled, Ordering::SeqCst);
     }
 
-    /// Хуки ставятся один раз, в отдельном потоке со своим циклом сообщений.
-    fn start(app: &AppHandle) {
+    fn init(app: &AppHandle, mouse: bool) {
         let _ = APP.set(app.clone());
+        if !mouse {
+            return;
+        }
         HOOKS.get_or_init(|| {
             std::thread::spawn(|| unsafe {
                 let module = GetModuleHandleW(std::ptr::null());
-                SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), module, 0);
-                SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), module, 0);
+                if SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), module, 0).is_null() {
+                    crate::logs::warn("Не удалось подключить кнопки мыши для голосового чата");
+                    return;
+                }
                 let mut msg: MSG = std::mem::zeroed();
                 while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
                     TranslateMessage(&msg);
@@ -100,12 +340,6 @@ mod imp {
                 }
             });
         });
-    }
-
-    fn emit<T: serde::Serialize + Clone>(event: &str, payload: T) {
-        if let Some(app) = APP.get() {
-            let _ = app.emit(event, payload);
-        }
     }
 
     fn handle(code: u32, down: bool) {
@@ -124,21 +358,8 @@ mod imp {
         }
         // Автоповтор зажатой клавиши шлёт много KEYDOWN — сообщаем только смену.
         if PRESSED.swap(down, Ordering::SeqCst) != down {
-            emit("ptt", down);
+            super::button(down);
         }
-    }
-
-    // Хуки должны отвечать быстро, поэтому внутри — только сравнение кода.
-    unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-        if code >= 0 {
-            let info = &*(lparam as *const KBDLLHOOKSTRUCT);
-            match wparam as u32 {
-                WM_KEYDOWN | WM_SYSKEYDOWN => handle(info.vkCode, true),
-                WM_KEYUP | WM_SYSKEYUP => handle(info.vkCode, false),
-                _ => {}
-            }
-        }
-        CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
     }
 
     unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -160,6 +381,37 @@ mod imp {
         }
         CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn ptt_waits_for_release_and_stops_on_rebind() {
+            let mut k = Keyboard::default();
+            k.assign(true, 0x56);
+            assert_eq!(k.sample(true, false), (None, false));
+            k.sample(false, false);
+            assert_eq!(k.sample(true, false), (Some(true), false));
+            assert_eq!(k.sample(true, false), (None, false));
+            assert_eq!(k.sample(false, false), (Some(false), false));
+            k.sample(true, false);
+            assert!(k.assign(true, MOUSE | 4));
+            assert_eq!(k.talk, 0);
+        }
+
+        #[test]
+        fn mute_toggles_once_per_press() {
+            let mut k = Keyboard::default();
+            k.assign(false, 0xA3);
+            assert!(!k.sample(false, true).1);
+            for _ in 0..2 {
+                assert!(!k.sample(false, false).1);
+                assert!(k.sample(false, true).1);
+                assert!(!k.sample(false, true).1);
+            }
+        }
+    }
 }
 
 /// macOS: перехват событий клавиатуры и мыши (`CGEventTap`) только на
@@ -179,7 +431,8 @@ mod imp {
     };
     use std::time::Duration;
 
-    use tauri::{AppHandle, Emitter};
+    use super::{emit, APP};
+    use tauri::AppHandle;
 
     const MOUSE: u32 = 0x1_0000;
     /// Клавиша, для которой нет кода Windows: `0x2_0000 | код macOS`.
@@ -231,7 +484,6 @@ mod imp {
     const KEYBOARD_AUTOREPEAT: u32 = 8;
     const KEYBOARD_KEYCODE: u32 = 9;
 
-    static APP: OnceLock<AppHandle> = OnceLock::new();
     static STARTED: OnceLock<()> = OnceLock::new();
     static TAP: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
     static KEY: AtomicU32 = AtomicU32::new(0);
@@ -250,9 +502,7 @@ mod imp {
 
     pub fn set_key(app: &AppHandle, key: Option<u32>) {
         KEY.store(key.unwrap_or(0), Ordering::SeqCst);
-        if PRESSED.swap(false, Ordering::SeqCst) {
-            emit("ptt", false);
-        }
+        PRESSED.store(false, Ordering::SeqCst);
         if key.is_some() {
             start(app);
         }
@@ -312,12 +562,6 @@ mod imp {
         });
     }
 
-    fn emit<T: serde::Serialize + Clone>(event: &str, payload: T) {
-        if let Some(app) = APP.get() {
-            let _ = app.emit(event, payload);
-        }
-    }
-
     fn handle(code: u32, down: bool) {
         if down && CAPTURE.swap(false, Ordering::SeqCst) {
             emit("ptt-captured", code);
@@ -332,7 +576,7 @@ mod imp {
             return;
         }
         if PRESSED.swap(down, Ordering::SeqCst) != down {
-            emit("ptt", down);
+            super::button(down);
         }
     }
 

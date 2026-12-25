@@ -38,7 +38,9 @@ async fn latest_apk() -> Result<Option<(String, String, Option<String>)>, String
         return Ok(None); // в этом релизе APK нет
     };
     let version = apk.get("version").and_then(|v| v.as_str()).unwrap_or_default();
-    let url = apk.get("url").and_then(|v| v.as_str()).unwrap_or_default();
+    // У 32-битных приставок другой APK. Если его нет, не предлагать arm64.
+    let field = if cfg!(target_arch = "arm") { "url_armv7" } else { "url" };
+    let url = apk.get(field).and_then(|v| v.as_str()).unwrap_or_default();
     if version.is_empty() || url.is_empty() {
         return Ok(None);
     }

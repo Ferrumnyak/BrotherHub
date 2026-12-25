@@ -7,8 +7,15 @@
 #   docker compose up -d
 # Подробно — docs/DEPLOY.md.
 
+x-bounded-logs: &bounded-logs
+  driver: json-file
+  options:
+    max-size: "5m"
+    max-file: "3"
+
 services:
   server:
+    logging: *bounded-logs
     image: ghcr.io/ferrumnyak/brotherwatch-server:latest
     restart: unless-stopped
     environment:
@@ -26,6 +33,7 @@ services:
       - "8080"
 
   livekit:
+    logging: *bounded-logs
     image: livekit/livekit-server:latest
     restart: unless-stopped
     command: --config /etc/livekit.yaml
@@ -41,6 +49,7 @@ services:
       - "7880"
 
   caddy:
+    logging: *bounded-logs
     image: caddy:2
     restart: unless-stopped
     environment:

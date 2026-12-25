@@ -407,6 +407,12 @@ impl Session {
             player.set_pause(true);
         }
         if is_url(&media) && !self.is_host() {
+            // Голос и чат доступны до первой установки инструментов.
+            // После установки интерфейс попросит подхватить текущее видео.
+            #[cfg(desktop)]
+            if !crate::player::mpv_available() || !crate::player::ytdlp_available() {
+                return;
+            }
             let opened = match self.ensure_player().await {
                 Ok(()) => self.load_media(&media).await,
                 Err(e) => Err(e),
@@ -1054,6 +1060,15 @@ fn ass_escape(text: &str) -> String {
 }
 
 // ---------- Команды для интерфейса ----------
+
+#[cfg(desktop)]
+#[tauri::command]
+pub async fn player_ready(session: State<'_, SharedSession>) -> Result<(), String> {
+    let mut s = session.lock().await;
+    s.follow_media().await;
+    s.apply().await;
+    Ok(())
+}
 
 #[tauri::command]
 pub async fn open_file(session: State<'_, SharedSession>, path: String) -> Result<(), String> {
