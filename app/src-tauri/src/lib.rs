@@ -27,6 +27,8 @@ mod adhd;
 #[cfg_attr(mobile, path = "browser_mobile.rs")]
 mod browser;
 #[cfg(desktop)]
+mod cinema;
+#[cfg(desktop)]
 mod certs;
 #[cfg(desktop)]
 mod deeplink;
@@ -138,6 +140,10 @@ pub fn run() {
         browser::browser_close,
         browser::browser_hide,
         browser::browser_show,
+        cinema::cinema_open,
+        cinema::cinema_close,
+        cinema::cinema_read,
+        cinema::cinema_follow,
         prefetch::prefetch_media,
         update::update_check,
         update::update_install,

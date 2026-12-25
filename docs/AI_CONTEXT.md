@@ -1,6 +1,6 @@
 # BrotherHub · карта проекта для ИИ и разработчика
 
-Ориентир для версии 0.6.1 на компьютере и 0.0.4 на Android. Если открыта другая ревизия, сверь версии и команды с её исходниками. Для Mac есть отдельный [релиз 0.6.0](https://github.com/Ferrumnyak/BrotherHub/releases/tag/v0.6.0).
+Ориентир для версии 0.6.2 на Windows и 0.0.4 на Android. Если открыта другая ревизия, сверь версии и команды с её исходниками. Для Mac есть отдельный [релиз 0.6.0](https://github.com/Ferrumnyak/BrotherHub/releases/tag/v0.6.0).
 
 ## С чего начать
 
@@ -49,6 +49,7 @@ Caddy → HTTPS и WSS. Медиатрафик LiveKit требует отдел
 | Клавиши микрофона | `hotkey.ts`, `ptt.rs` | `App.tsx`, события `ptt`, `ptt-captured` и `mute-toggle` |
 | Кинозал и синхронизация | `session.rs`, `player.rs`, `video.rs` | `PlayerSetup.tsx`, `tools.rs`, `overlay.rs`, `reactions.rs`, `Reactions.tsx` |
 | Ссылки и очередь | `browse.ts`, `titles.ts`, `Roulette.tsx` | `browser.rs`, `sites.rs`, `titles.rs`, `playlist.rs`, `prefetch.rs`, `spin_roulette` на сервере |
+| [LordFilm и Zona](CINEMA.md) | `cinema.ts`, `CinemaBar.tsx`, `App.tsx` | `cinema.rs`, `cinema.js`, `cinema_ads.js`, `cinema/ad_filter.rs` для WebView2 |
 | Подготовка соединений с видеосайтами | `dpi.rs`, `certs.rs` | `build.rs`, `byedpi/` и `certs/` в `app/src-tauri`, [описание](DEVELOPMENT.md) |
 | Приглашение | `App.tsx`, `deeplink.rs` | `site/index.html`, `.github/workflows/pages.yml`, на Android также `PlayerPlugin.kt` |
 | Телефон и ТВ | `platform.ts`, `tv.ts`, `remoteMic.ts` | `mobile.rs`, `player_android.rs`, `video_mobile.rs`, Kotlin-проект в `app/src-tauri/gen/android` |

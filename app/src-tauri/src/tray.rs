@@ -11,7 +11,7 @@ use tauri::{App, AppHandle, Emitter, Manager};
 static CLOSE_TO_TRAY: AtomicBool = AtomicBool::new(false);
 
 /// Окна поверх главного — прячутся и показываются вместе с ним.
-const AUX_WINDOWS: &[&str] = &["controls", "reactions", "browser"];
+const AUX_WINDOWS: &[&str] = &["controls", "reactions", "browser", crate::cinema::LABEL];
 
 pub fn setup(app: &App) -> tauri::Result<()> {
     let show = MenuItem::with_id(app, "show", "Открыть BrotherHub", true, None::<&str>)?;

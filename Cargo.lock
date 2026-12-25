@@ -349,7 +349,7 @@ dependencies = [
 
 [[package]]
 name = "brotherwatch"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "brotherwatch-shared",
  "cc",
@@ -371,12 +371,14 @@ dependencies = [
  "tauri-plugin-updater",
  "tokio",
  "tokio-tungstenite 0.26.2",
+ "webview2-com",
+ "windows",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "brotherwatch-server"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -394,7 +396,7 @@ dependencies = [
 
 [[package]]
 name = "brotherwatch-shared"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "serde",
  "serde_json",

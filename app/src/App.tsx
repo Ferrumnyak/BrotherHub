@@ -36,6 +36,8 @@ import {
   type VoiceAccess,
 } from "./protocol";
 import { pageTitle, SITES, siteOf, videoLink, type Site } from "./browse";
+import { CINEMAS, cinemaPage, cinemaRoom, type CinemaPage } from "./cinema";
+import { CinemaBar } from "./CinemaBar";
 import { EMOJI_GROUPS, recentEmoji, rememberEmoji } from "./emoji";
 import { savedTheme, setTheme, THEMES, type ThemeId } from "./theme";
 import { IS_ANDROID, IS_MAC } from "./platform";
@@ -155,6 +157,8 @@ function playbackStatus(
 
 /** Название видео с сайта, а пока оно не пришло — коротко ссылка. */
 function mediaTitle(media: string): string {
+  const web = cinemaRoom(media);
+  if (web) return web.site.title + " · " + web.title;
   const known = knownTitle(media);
   if (known) return known;
   if (!isUrl(media)) return media;
@@ -560,14 +564,12 @@ function CoverView({ cover, paused }: { cover: Cover; paused: boolean }) {
 }
 
 /** Плитки площадок для выбора видео. */
-function SitePicker({ onPick, isHost }: { onPick: (site: Site) => void; isHost: boolean }) {
+function SitePicker({ onPick, onCinema }: {
+  onPick: (site: Site) => void;
+  onCinema: (page: CinemaPage) => void;
+}) {
   return (
     <div className="site-picker">
-      <p className="site-picker-lead">
-        {isHost
-          ? "Выбери площадку, найди видео и включи его для всех"
-          : "Выбери площадку и найди, что предложить"}
-      </p>
       <div className="site-tiles">
         {SITES.map((site) => (
           <button key={site.id} className="site-tile" onClick={() => onPick(site)}>
@@ -576,6 +578,14 @@ function SitePicker({ onPick, isHost }: { onPick: (site: Site) => void; isHost: 
             </span>
             <span className="site-name">{site.title}</span>
             <span className="site-hint">{site.hint}</span>
+          </button>
+        ))}
+        {!IS_ANDROID && CINEMAS.map((site) => (
+          <button key={site.id} className="site-tile" onClick={() => onCinema({ site, url: site.home })}
+            title={site.home}>
+            <span className="site-mark big" style={{ background: site.color }}>{site.mark}</span>
+            <span className="site-name">{site.title}</span>
+            <span className="site-hint">Пробный режим</span>
           </button>
         ))}
       </div>
@@ -679,7 +689,8 @@ export default function App() {
   /** Открыто окно выбора, что показывать. */
   const [picking, setPicking] = useState(false);
   // Выбор видео на площадках: плитки площадок или открытый сайт.
-  const [browsing, setBrowsing] = useState<"pick" | "site" | null>(null);
+  const [browsing, setBrowsing] = useState<"pick" | "site" | CinemaPage | null>(null);
+  const webCinema = typeof browsing === "object" ? browsing : null;
   const [browserUrl, setBrowserUrl] = useState<string | null>(null);
   const [browseNote, setBrowseNote] = useState<string | null>(null);
   const screenRef = useRef<HTMLVideoElement>(null);
@@ -897,6 +908,7 @@ export default function App() {
           const fresh = !msg.resumed || chatKey.current !== historyKey;
           if (fresh) {
             chatKey.current = historyKey;
+            setLoadedBy(new Map());
             setRecipient(null);
             dispatchThread({ type: "reset" });
             setDirectLines({});
@@ -1021,6 +1033,7 @@ export default function App() {
           // действие ведущего автозапуск отменяет.
           if (msg.action === "set_media") {
             const media = msg.playback.media;
+            if (cinemaRoom(media)) setLoadedBy(new Map());
             autoplayRef.current =
               media && isUrl(media) ? { media, since: Date.now() } : null;
           } else if (msg.action) {
@@ -1344,6 +1357,12 @@ export default function App() {
     e.preventDefault();
     const link = url.trim();
     if (!link) return;
+    const page = cinemaPage(link);
+    if (page && !IS_ANDROID) {
+      setUrl("");
+      setBrowsing(page);
+      return;
+    }
     if (!isHost) {
       await handleSuggest();
       return;
@@ -1605,6 +1624,7 @@ export default function App() {
         return;
       }
       if (e.defaultPrevented) return;
+      if (webCinema || cinemaRoom(playback?.media ?? null)) return;
       if (!playback?.media && !fullscreen && !mini) return;
       if (e.code === "Space" && !typing && !onButton) {
         e.preventDefault();
@@ -1624,7 +1644,7 @@ export default function App() {
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [joinedRoom, !!playback?.media, fullscreen, mini]);
+  }, [joinedRoom, playback?.media, fullscreen, mini, webCinema]);
 
   // В полном экране и в мини-окне панель плеера лежит поверх видео и
   // прячется, если мышь не двигается (в мини-окне — и когда мышь ушла с окна).
@@ -2367,9 +2387,9 @@ export default function App() {
 
   // Вернулись из трея с открытым «Обзором» — показать сайт обратно.
   useEffect(() => {
-    if (shownTick === 0 || browsing !== "site") return;
+    if (shownTick === 0 || (browsing !== "site" && !webCinema)) return;
     const rect = videoArea();
-    if (rect) invoke("browser_place", { rect }).catch(() => {});
+    if (rect) invoke("browser_place", { rect, personal: !!webCinema }).catch(() => {});
   }, [shownTick]);
 
   // Видео закрыли — обложка прошлого трека не нужна.
@@ -2645,12 +2665,29 @@ export default function App() {
     };
   }, [mini]);
 
+  // У кинотеатров отдельное окно без истории обычного «Обзора».
   useEffect(() => {
-    if (browsing !== "site") return;
+    if (!webCinema) return;
+    const rect = videoArea();
+    if (!rect) return;
+    let active = true;
+    invoke("cinema_open", { url: webCinema.url, rect }).catch((err) => {
+      if (!active) return;
+      setError(String(err));
+      setBrowsing("pick");
+    });
+    return () => {
+      active = false;
+      invoke("cinema_close").catch(() => {});
+    };
+  }, [webCinema]);
+
+  useEffect(() => {
+    if (browsing !== "site" && !webCinema) return;
     const el = videoRef.current;
     const update = () => {
       const rect = videoArea();
-      if (rect) invoke("browser_place", { rect }).catch(() => {});
+      if (rect) invoke("browser_place", { rect, personal: !!webCinema }).catch(() => {});
     };
     let frame = 0;
     const schedule = () => {
@@ -2665,7 +2702,7 @@ export default function App() {
     window.addEventListener("resize", schedule);
     // На телефоне страница прокручивается — сайт едет следом.
     window.addEventListener("scroll", schedule, true);
-    const poll = setInterval(() => {
+    const poll = webCinema ? undefined : setInterval(() => {
       invoke<string | null>("browser_url")
         .then((u) => {
           setBrowserUrl(u);
@@ -2681,7 +2718,7 @@ export default function App() {
       window.removeEventListener("scroll", schedule, true);
       clearInterval(poll);
       // Не закрываем, а прячем: в следующий раз вернёмся на ту же страницу.
-      invoke("browser_hide").catch(() => {});
+      if (!webCinema) invoke("browser_hide").catch(() => {});
       setBrowserUrl(null);
     };
   }, [browsing]);
@@ -2971,7 +3008,10 @@ export default function App() {
 
   const media = playback?.media ?? null;
   const hostName = members.find((m) => m.id === host)?.name;
-  const needsFile = !isHost && media !== null && !isUrl(media) && player.loaded !== media;
+  const webRoom = cinemaRoom(media);
+  const cinemaViewers = webCinema ? members.filter((member) => member.online && member.id !== host) : [];
+  const typedCinema = !IS_ANDROID && url && cinemaPage(url.trim());
+  const needsFile = !webRoom && !isHost && media !== null && !isUrl(media) && player.loaded !== media;
   const needsReopen = !isHost && media !== null && player.loaded === media && !player.running;
 
   const others = members.length - 1;
@@ -3281,13 +3321,13 @@ export default function App() {
             }}>{watching ? "Не смотреть" : "Смотреть"}</button>
           </div>
         )}
-        {cinemaOpen && !sharingNow && !setup && !fullscreen && !mini && (
+        {cinemaOpen && !webCinema && !sharingNow && !setup && !fullscreen && !mini && (
           <form className="source-bar" onSubmit={handleOpenUrl}>
             <button
               type="button"
               className={browsing ? "browse-open active" : "browse-open"}
               onClick={() => (browsing ? closeBrowser() : reopenBrowser())}
-              title="Найти видео на YouTube, VK Видео, Rutube и «Ю»"
+              title="Открыть площадки с видео"
             >
               <Icon name="grid" size={18} />
               Обзор
@@ -3304,7 +3344,7 @@ export default function App() {
                 }
                 aria-label="Ссылка на видео"
               />
-              {isHost && (!IS_ANDROID || url.trim() !== "") && (
+              {isHost && !typedCinema && (!IS_ANDROID || url.trim() !== "") && (
                 <button
                   type="button"
                   className="ghost"
@@ -3317,7 +3357,7 @@ export default function App() {
               )}
               {(!IS_ANDROID || url.trim() !== "") && (
                 <button type="submit" className="go" disabled={!url.trim()}>
-                  {isHost ? "Смотреть" : "Предложить"}
+                  {typedCinema ? "Открыть сайт" : isHost ? "Смотреть" : "Предложить"}
                 </button>
               )}
             </label>
@@ -3370,6 +3410,18 @@ export default function App() {
             </button>
           </div>
         )}
+        {!fullscreen && !mini && webRoom && !webCinema && (
+          <div className="notice">
+            <span>
+              {webRoom.title} · {IS_ANDROID ? "Просмотр сайта доступен на компьютере" : "Запусти тот же фильм и выбери ту же серию"}
+            </span>
+            {!IS_ANDROID && (
+              <button className="primary" onClick={() => setBrowsing(webRoom)}>
+                Открыть {webRoom.site.title}
+              </button>
+            )}
+          </div>
+        )}
         {!fullscreen && !mini && needsFile && (
           <div className="notice">
             <span>
@@ -3396,16 +3448,29 @@ export default function App() {
 
         {!fullscreen && !mini && browsing !== null && (
           <div className="browser-bar">
-            {browsing === "site" ? (
+            {(browsing === "site" || webCinema) && (
               <>
+                <button className="ghost icon-only" onClick={() => setBrowsing("pick")}
+                  title="Все площадки" aria-label="Все площадки">
+                  <Icon name="grid" size={18} />
+                </button>
                 <button
                   className="ghost icon-only"
-                  onClick={() => invoke("browser_back").catch(() => {})}
+                  onClick={() => invoke("browser_back", { personal: !!webCinema }).catch(() => {})}
                   title="Назад"
                   aria-label="Назад"
                 >
                   <Icon name="back" size={18} />
                 </button>
+              </>
+            )}
+            {webCinema ? (
+              <CinemaBar site={webCinema.site} playback={playback} isHost={isHost}
+                viewers={cinemaViewers.length}
+                confirmed={cinemaViewers.filter((member) => loadedBy.get(member.id) === media).length}
+              />
+            ) : browsing === "site" ? (
+              <>
                 <div className="site-chips" role="tablist" aria-label="Площадки">
                   {SITES.map((site) => (
                     <button
@@ -3442,7 +3507,7 @@ export default function App() {
                 </button>
               </>
             ) : (
-              <span className="browser-title">Где ищем, что посмотреть?</span>
+              <span className="browser-title">{isHost ? "Выбери площадку для просмотра" : "Где ищем, что посмотреть?"}</span>
             )}
             <button
               className="ghost icon-only"
@@ -3457,10 +3522,10 @@ export default function App() {
 
         <div className="video" ref={videoRef}>
           {IS_ANDROID && <ReactionsLayer inline />}
-          {browsing === "site" ? (
+          {browsing === "site" || webCinema ? (
             <div className="video-placeholder">Открываю сайт…</div>
           ) : browsing === "pick" ? (
-            <SitePicker onPick={openSite} isHost={isHost} />
+            <SitePicker onPick={openSite} onCinema={setBrowsing} />
           ) : screenShare && !sharing ? (
             <>
               <video ref={screenRef} className="screen-share" autoPlay playsInline muted />
@@ -3497,7 +3562,7 @@ export default function App() {
         </div>
 
         {sharingNow && !fullscreen && !mini && stagePeople(true)}
-        {!mini && !setup && !sharingNow && !lounge && (
+        {!mini && !setup && !sharingNow && !lounge && !webCinema && !webRoom && browsing !== "pick" && (
         <PlayerControls
           onHover={(over) => (overControlsRef.current = over)}
           info={info}

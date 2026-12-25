@@ -1,0 +1,243 @@
+//! Личные кинозалы. Плеер остаётся на странице, у каждого свой сеанс.
+//! В обоих направлениях передаём только состояние HTML-видео, без адреса потока.
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tauri::webview::NewWindowResponse;
+use tauri::{AppHandle, Manager, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tokio::sync::oneshot;
+
+use crate::browser::{main_window, open_lock, place, Area};
+
+#[cfg(windows)]
+mod ad_filter;
+
+pub(super) const LABEL: &str = "personal-cinema";
+const SCRIPT: &str = concat!(
+    include_str!("cinema_ads.js"),
+    "\n",
+    include_str!("cinema.js")
+);
+
+fn allowed(url: &Url) -> bool {
+    url.scheme() == "https"
+        && matches!(url.host_str(), Some("filmlord.tv" | "ru8.zona-tv.link"))
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+}
+
+fn check_main(window: &WebviewWindow) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("Команда доступна только из главного окна".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn cinema_open(
+    app: AppHandle,
+    window: WebviewWindow,
+    url: String,
+    rect: Area,
+) -> Result<(), String> {
+    check_main(&window)?;
+    let url = Url::parse(&url).map_err(|_| "Некорректный адрес кинотеатра")?;
+    if !allowed(&url) {
+        return Err("Этот адрес не входит в список кинотеатров".into());
+    }
+    let _turn = open_lock().lock().await;
+    let main = main_window(&app)?;
+    let data = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| e.to_string())?
+        .join(LABEL);
+    let origin = url.origin();
+    let popup_origin = origin.clone();
+    let handle = app.clone();
+    // В Windows сначала подключаем фильтр WebView2, а затем загружаем страницу.
+    #[cfg(windows)]
+    let start = Url::parse("about:blank").unwrap();
+    #[cfg(not(windows))]
+    let start = url;
+    let builder = WebviewWindowBuilder::new(&app, LABEL, WebviewUrl::External(start))
+        .title("BrotherHub — кинотеатр")
+        .data_directory(data)
+        .incognito(true)
+        .initialization_script_for_all_frames(SCRIPT)
+        .on_navigation(move |next| {
+            next.as_str() == "about:blank" || (allowed(next) && next.origin() == origin)
+        })
+        .on_download(|_, _| false)
+        .on_new_window(move |next, _| {
+            // Карточки с target="_blank" открываем в том же окне.
+            if allowed(&next) && next.origin() == popup_origin {
+                let app = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Some(view) = app.get_webview_window(LABEL) {
+                        let _ = view.navigate(next);
+                    }
+                });
+            }
+            NewWindowResponse::Deny
+        })
+        .decorations(false)
+        .shadow(false)
+        .resizable(false)
+        .skip_taskbar(true)
+        .visible(false);
+    // Не отключаем SmartScreen и не выдаём автоматическое разрешение на микрофон.
+    #[cfg(windows)]
+    let builder = builder.additional_browser_args("--disable-features=msWebOOUI,msPdfOOUI");
+    let view = builder
+        .parent(&main)
+        .and_then(|b| b.build())
+        .map_err(|e| format!("Не удалось открыть кинотеатр: {e}"))?;
+    #[cfg(windows)]
+    {
+        if let Err(e) = ad_filter::install(&view).await {
+            crate::logs::warn(format!("Кинотеатр: работает только фильтр страницы ({e})"));
+        }
+        if let Err(e) = view.navigate(url) {
+            let _ = view.destroy();
+            return Err(format!("Не удалось открыть кинотеатр: {e}"));
+        }
+    }
+    let result = place(&app, &view, rect).and_then(|_| view.show().map_err(|e| e.to_string()));
+    if result.is_err() {
+        let _ = view.destroy();
+    }
+    result
+}
+
+#[tauri::command]
+pub async fn cinema_close(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
+    check_main(&window)?;
+    let _turn = open_lock().lock().await;
+    if let Some(view) = app.get_webview_window(LABEL) {
+        view.destroy().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Video {
+    key: String,
+    position: f64,
+    duration: f64,
+    paused: bool,
+    title: String,
+}
+
+fn valid_key(key: &str) -> bool {
+    !key.is_empty() && key.len() <= 64 && key.bytes().all(|c| c.is_ascii_alphanumeric())
+}
+
+fn parse_video(raw: &str) -> Option<Video> {
+    if raw.len() > 4096 {
+        return None;
+    }
+    let video: Video = serde_json::from_str(raw).ok()?;
+    (valid_key(&video.key)
+        && (0.0..=video.duration).contains(&video.position)
+        && video.duration > 0.0
+        && video.duration <= 86400.0)
+        .then_some(video)
+}
+
+#[derive(Serialize)]
+pub struct Page {
+    path: String,
+    video: Option<Video>,
+}
+
+#[tauri::command]
+pub async fn cinema_read(app: AppHandle, window: WebviewWindow) -> Result<Option<Page>, String> {
+    check_main(&window)?;
+    let Some(view) = app.get_webview_window(LABEL) else {
+        return Ok(None);
+    };
+    let url = view.url().map_err(|e| e.to_string())?;
+    if !allowed(&url) {
+        return Ok(None);
+    }
+    let (tx, mut rx) = oneshot::channel();
+    let tx = std::sync::Mutex::new(Some(tx));
+    view.eval_with_callback("window.__bhCinema?.read() ?? null", move |raw| {
+        if let Some(tx) = tx.lock().unwrap().take() {
+            let _ = tx.send(parse_video(&raw));
+        }
+    })
+    .map_err(|e| e.to_string())?;
+    let video = tokio::time::timeout(Duration::from_secs(2), &mut rx)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten();
+    if view.url().ok().as_ref() != Some(&url) {
+        return Ok(None);
+    }
+    Ok(Some(Page {
+        path: url.path().to_owned(),
+        video,
+    }))
+}
+
+/// Команда адресуется конкретному проигрывателю, а не следующему ролику на странице.
+#[tauri::command]
+pub async fn cinema_follow(
+    app: AppHandle,
+    window: WebviewWindow,
+    key: String,
+    position: f64,
+    paused: bool,
+) -> Result<(), String> {
+    check_main(&window)?;
+    if !valid_key(&key) || !(0.0..=86400.0).contains(&position) {
+        return Err("Некорректная позиция видео".into());
+    }
+    if let Some(view) = app.get_webview_window(LABEL) {
+        let target = serde_json::json!({ "key": key, "position": position, "paused": paused });
+        view.eval(format!("window.__bhCinema?.follow({target})"))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_exact_cinema_hosts() {
+        for url in [
+            "https://filmlord.tv/movie/",
+            "https://ru8.zona-tv.link/~bd-11-12",
+        ] {
+            assert!(allowed(&Url::parse(url).unwrap()));
+        }
+        for url in [
+            "http://filmlord.tv/",
+            "https://filmlord.tv.example.org/",
+            "https://ru7.zona-tv.link/",
+            "https://user@filmlord.tv/",
+            "https://filmlord.tv:9000/",
+            "https://127.0.0.1/",
+            "file:///test",
+        ] {
+            assert!(!allowed(&Url::parse(url).unwrap()));
+        }
+    }
+
+    #[test]
+    fn reject_invalid_player_state() {
+        let sample = r#"{"key":"v123","position":20,"duration":600,"paused":true,"title":"Фильм"}"#;
+        assert!(parse_video(sample).is_some());
+        assert!(parse_video(&sample.replace("20", "-1")).is_none());
+        assert!(parse_video(&sample.replace("20", "999")).is_none());
+        assert!(parse_video(&sample.replace("v123", "v();")).is_none());
+        assert!(parse_video("null").is_none());
+        assert!(parse_video(&"x".repeat(8192)).is_none());
+    }
+}

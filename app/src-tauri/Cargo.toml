@@ -59,6 +59,9 @@ objc2 = "0.6"
 # Только Windows: встраивание видео в окно и привязка mpv к жизни приложения.
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
+# Обработчик запросов только в окне кинотеатра. Те же версии, что у Tauri.
+webview2-com = "0.39"
+windows = { version = "0.62", features = ["Win32_System_Com", "Win32_UI_Shell"] }
 
 [target.'cfg(windows)'.dependencies.windows-sys]
 version = "0.61"

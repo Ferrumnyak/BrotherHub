@@ -85,7 +85,7 @@ async fn current_view(app: &AppHandle) -> Option<WebviewWindow> {
 }
 
 /// Открытие по одному: второй вызов, пока окно создаётся, создал бы ещё одно.
-fn open_lock() -> &'static tokio::sync::Mutex<()> {
+pub(super) fn open_lock() -> &'static tokio::sync::Mutex<()> {
     static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
@@ -98,13 +98,13 @@ fn allowed(url: &Url) -> bool {
         })
 }
 
-fn main_window(app: &AppHandle) -> Result<WebviewWindow, String> {
+pub(super) fn main_window(app: &AppHandle) -> Result<WebviewWindow, String> {
     app.try_state::<MainWindow>()
         .map(|m| m.0.clone())
         .ok_or_else(|| "Главное окно не найдено".to_string())
 }
 
-fn place(app: &AppHandle, view: &WebviewWindow, rect: Area) -> Result<(), String> {
+pub(super) fn place(app: &AppHandle, view: &WebviewWindow, rect: Area) -> Result<(), String> {
     *LAST.lock().unwrap() = Some(rect);
     let origin = main_window(app)?.inner_position().map_err(|e| e.to_string())?;
     if let Some(zoom) = rect.zoom {
@@ -204,10 +204,21 @@ fn build(
     builder.parent(main)?.build()
 }
 
+fn visible_browser(app: &AppHandle) -> Option<WebviewWindow> {
+    app.get_webview_window(crate::cinema::LABEL)
+        .or_else(|| app.get_webview_window(LABEL))
+}
+
 /// Передвинуть браузер вслед за областью видео (`None` — спрятать).
 #[tauri::command]
-pub async fn browser_place(app: AppHandle, rect: Option<Area>) -> Result<(), String> {
-    let Some(view) = app.get_webview_window(LABEL) else {
+pub async fn browser_place(
+    app: AppHandle,
+    rect: Option<Area>,
+    personal: Option<bool>,
+) -> Result<(), String> {
+    // Пока создаётся новое окно, не показываем лежащую под ним старую страницу.
+    let label = if personal == Some(true) { crate::cinema::LABEL } else { LABEL };
+    let Some(view) = app.get_webview_window(label) else {
         return Ok(());
     };
     match rect {
@@ -224,7 +235,7 @@ pub fn follow(app: &AppHandle) {
     let Some(rect) = *LAST.lock().unwrap() else {
         return;
     };
-    let (Some(view), Ok(main)) = (app.get_webview_window(LABEL), main_window(app)) else {
+    let (Some(view), Ok(main)) = (visible_browser(app), main_window(app)) else {
         return;
     };
     if let Ok(origin) = main.inner_position() {
@@ -241,8 +252,9 @@ pub async fn browser_url(app: AppHandle) -> Option<String> {
 
 /// Назад по истории страницы.
 #[tauri::command]
-pub async fn browser_back(app: AppHandle) -> Result<(), String> {
-    if let Some(view) = app.get_webview_window(LABEL) {
+pub async fn browser_back(app: AppHandle, personal: Option<bool>) -> Result<(), String> {
+    let label = if personal == Some(true) { crate::cinema::LABEL } else { LABEL };
+    if let Some(view) = app.get_webview_window(label) {
         view.eval("history.back()").map_err(|e| e.to_string())?;
     }
     Ok(())
