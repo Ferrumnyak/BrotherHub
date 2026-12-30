@@ -50,6 +50,10 @@
 
 ## Инструкции
 
+Для проверочной сборки Windows x64 с любого компьютера открой
+[GitHub Actions](https://github.com/Ferrumnyak/BrotherHub/actions/workflows/windows.yml).
+Порядок запуска и сборка на своём компьютере описаны в [AGENTS.md](../AGENTS.md).
+
 Для локальной проверки голосовой версии на Windows используй
 `npm.cmd --prefix app run build:voice` из корня репозитория после настройки
 сервера по умолчанию через `VITE_DEFAULT_SERVER`. Команда собирает

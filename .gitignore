@@ -14,6 +14,7 @@ Thumbs.db
 desktop.ini
 
 # Local secrets / config
+/обо мне.md
 .env
 *.local.toml
 
