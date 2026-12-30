@@ -144,6 +144,8 @@ pub fn run() {
         cinema::cinema_close,
         cinema::cinema_read,
         cinema::cinema_follow,
+        cinema::cinema_player_only,
+        cinema::cinema_apply_pick,
         prefetch::prefetch_media,
         update::update_check,
         update::update_install,

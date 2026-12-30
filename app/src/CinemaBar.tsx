@@ -11,6 +11,7 @@ interface Binding {
   key: string;
   host: string;
   path: string;
+  pick: string;
   duration: number;
   last: TimedState | null;
   held: boolean;
@@ -48,6 +49,7 @@ export function CinemaBar({ site, url, isHost, playback, viewers, confirmed }: {
   const [waiting, setWaiting] = useState(false);
   const [note, setNote] = useState("");
   const binding = useRef<Binding | null>(null);
+  const appliedPick = useRef("");
   const host = useRef(isHost);
   host.current = isHost;
   const room = useRef<TimedState | null>(null);
@@ -58,7 +60,17 @@ export function CinemaBar({ site, url, isHost, playback, viewers, confirmed }: {
   const video = page?.video;
   const matches = shared?.site.id === site.id
     && shared.host === page?.host
-    && new URL(shared.url).pathname === page?.path;
+    && new URL(shared.url).pathname === page?.path
+    && (!shared.pick || !page?.pick || shared.pick === page.pick);
+
+  useEffect(() => {
+    if (isHost || !shared?.pick || shared.site.id !== site.id) return;
+    if (page?.host !== shared.host || page?.path !== new URL(shared.url).pathname) return;
+    const key = `${shared.url}|${shared.pick}`;
+    if (appliedPick.current === key) return;
+    appliedPick.current = key;
+    invoke("cinema_apply_pick", { pick: shared.pick }).catch(() => {});
+  }, [isHost, shared?.site.id, shared?.host, shared?.url, shared?.pick, site.id, page?.host, page?.path]);
 
   function stop(message: string, clear: boolean) {
     const current = binding.current;
@@ -74,12 +86,12 @@ export function CinemaBar({ site, url, isHost, playback, viewers, confirmed }: {
 
   function start(snapshot: Snapshot, selected: WebVideo) {
     const media = isHost
-      ? cinemaMedia(site, snapshot.path, selected.title, snapshot.host)
+      ? cinemaMedia(site, snapshot.path, selected.title, snapshot.host, snapshot.pick)
       : playback?.media;
     if (!media || (!isHost && !matches)) return;
     const current: Binding = {
-      key: selected.key, media, host: snapshot.host, path: snapshot.path, duration: selected.duration,
-      last: null, held: false, pendingUntil: isHost ? performance.now() + 5000 : 0,
+      key: selected.key, media, host: snapshot.host, path: snapshot.path, pick: snapshot.pick ?? "",
+      duration: selected.duration, last: null, held: false, pendingUntil: isHost ? performance.now() + 5000 : 0,
     };
     binding.current = current;
     setActive(true);
@@ -116,7 +128,8 @@ export function CinemaBar({ site, url, isHost, playback, viewers, confirmed }: {
         return;
       }
       current.pendingUntil = 0;
-      if (snapshot && (snapshot.host !== current.host || snapshot.path !== current.path)) {
+      if (snapshot && (snapshot.host !== current.host || snapshot.path !== current.path
+          || (current.pick && snapshot.pick && snapshot.pick !== current.pick))) {
         stop("Видео сменилось. Подключи его заново", true);
         return;
       }
@@ -188,6 +201,19 @@ export function CinemaBar({ site, url, isHost, playback, viewers, confirmed }: {
         <span className="cinema-name-text">{label}</span>
       </span>
       <span className="browser-hint" title={status}>{status}</span>
+      {page?.hasPlayer && (
+        <button
+          className="ghost"
+          onClick={() => {
+            const next = !page.playerOnly;
+            setPage((prev) => (prev ? { ...prev, playerOnly: next } : prev));
+            invoke("cinema_player_only", { enabled: next }).catch(() => {});
+          }}
+          title={page.playerOnly ? "Показать всю страницу сайта" : "Скрыть лишнее и оставить только плеер"}
+        >
+          {page.playerOnly ? "Весь сайт" : "Только плеер"}
+        </button>
+      )}
       {waiting && video && (
         <button className="go" onClick={() => start(page, video)}
           title="Подключить новый плеер, если фильм уже начался">

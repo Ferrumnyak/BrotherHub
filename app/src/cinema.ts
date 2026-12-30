@@ -6,7 +6,7 @@ export const CINEMAS = [
 ] as const;
 
 export type Cinema = (typeof CINEMAS)[number];
-export type CinemaPage = { site: Cinema; url: string };
+export type CinemaPage = { site: Cinema; url: string; pick?: string };
 export type WebVideo = {
   key: string;
   title: string;
@@ -14,7 +14,18 @@ export type WebVideo = {
   position: number;
   paused: boolean;
 };
-export type Snapshot = { host: string; path: string; video: WebVideo | null };
+export type Snapshot = {
+  host: string;
+  path: string;
+  video: WebVideo | null;
+  hasPlayer?: boolean;
+  playerOnly?: boolean;
+  pick?: string;
+};
+
+export function validPick(pick?: string): string {
+  return pick && /^[fpe]=\d{1,4}(?:,[fpe]=\d{1,4}){0,2}$/.test(pick) ? pick : "";
+}
 
 const BLOCKED_TLDS = new Set([
   "localhost", "local", "internal", "home", "lan", "arpa", "invalid", "test", "example",
@@ -67,24 +78,26 @@ function publicPath(path: string) {
     && !path.includes("..");
 }
 
-export function cinemaMedia(site: Cinema, path: string, rawTitle: string, host?: string) {
+export function cinemaMedia(site: Cinema, path: string, rawTitle: string, host?: string, pick?: string) {
   const cleaned = rawTitle.replace(/[\u0000-\u001f|\u202a-\u202e\u2066-\u2069]/g, " ")
     .replace(/\s+/g, " ").trim().slice(0, 100);
   const title = cleaned && !/https?:|[?&#=]/i.test(cleaned) ? cleaned : "Видео";
   const defaultHost = cinemaDefaultHost(site);
+  const suffix = validPick(pick);
+  const tail = suffix ? " | " + suffix : "";
   if (!host || host === defaultHost) {
     const page = publicPath(path) ? path : new URL(site.home).pathname;
-    return "[" + site.title + "] " + title + " | " + page;
+    return "[" + site.title + "] " + title + " | " + page + tail;
   }
   if (cinemaHostSite(host)?.id === site.id) {
     const page = publicPath(path) ? path : "/";
-    return "[" + site.title + "] " + title + " | " + host + page;
+    return "[" + site.title + "] " + title + " | " + host + page + tail;
   }
-  return "[" + site.title + "] " + title + " | " + new URL(site.home).pathname;
+  return "[" + site.title + "] " + title + " | " + new URL(site.home).pathname + tail;
 }
 
 export function cinemaRoom(media: string | null) {
-  const match = media?.match(/^\[(LordFilm|Zona)\] ([^|\r\n]{1,100}) \| ([^|\r\n]+)$/);
+  const match = media?.match(/^\[(LordFilm|Zona)\] ([^|\r\n]{1,100}) \| ([^|\r\n]+?)(?: \| ([fpe]=\d{1,4}(?:,[fpe]=\d{1,4}){0,2}))?$/);
   if (!match) return null;
   const site = CINEMAS.find((item) => item.title === match[1]);
   if (!site) return null;
@@ -103,7 +116,7 @@ export function cinemaRoom(media: string | null) {
   if (!publicPath(path) || cinemaHostSite(host)?.id !== site.id) return null;
   const url = new URL(path, "https://" + host);
   if (url.hostname !== host || url.pathname !== path || url.origin !== "https://" + host) return null;
-  return { site, host, url: url.href, title: match[2] };
+  return { site, host, url: url.href, title: match[2], pick: match[4] || "" };
 }
 
 export interface TimedState {

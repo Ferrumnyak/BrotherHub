@@ -3412,10 +3412,15 @@ export default function App() {
         )}
         {!fullscreen && !mini && webRoom && !webCinema && (() => {
           const isMirror = webRoom.host !== cinemaDefaultHost(webRoom.site);
+          const hint = IS_ANDROID
+            ? "Просмотр сайта доступен на компьютере"
+            : webRoom.pick
+              ? "Открой сайт — серия выберется сама, нажми Play"
+              : "Запусти тот же фильм и выбери ту же серию";
           return (
             <div className="notice">
               <span>
-                {webRoom.title}{isMirror ? ` (${webRoom.host})` : ""} · {IS_ANDROID ? "Просмотр сайта доступен на компьютере" : "Запусти тот же фильм и выбери ту же серию"}
+                {webRoom.title}{isMirror ? ` (${webRoom.host})` : ""} · {hint}
               </span>
               {!IS_ANDROID && (
                 <button className="primary" title={webRoom.url} onClick={() => setBrowsing(webRoom)}>

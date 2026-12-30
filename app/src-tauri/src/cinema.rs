@@ -210,11 +210,7 @@ fn valid_key(key: &str) -> bool {
     !key.is_empty() && key.len() <= 64 && key.bytes().all(|c| c.is_ascii_alphanumeric())
 }
 
-fn parse_video(raw: &str) -> Option<Video> {
-    if raw.len() > 4096 {
-        return None;
-    }
-    let video: Video = serde_json::from_str(raw).ok()?;
+fn validate_video(video: Video) -> Option<Video> {
     (valid_key(&video.key)
         && (0.0..=video.duration).contains(&video.position)
         && video.duration > 0.0
@@ -222,11 +218,76 @@ fn parse_video(raw: &str) -> Option<Video> {
         .then_some(video)
 }
 
+#[cfg(test)]
+fn parse_video(raw: &str) -> Option<Video> {
+    if raw.len() > 4096 {
+        return None;
+    }
+    let video: Video = serde_json::from_str(raw).ok()?;
+    validate_video(video)
+}
+
+fn valid_pick(pick: &str) -> bool {
+    if pick.is_empty() {
+        return true;
+    }
+    if pick.len() > 32 || !pick.is_ascii() {
+        return false;
+    }
+    let parts: Vec<&str> = pick.split(',').collect();
+    if !(1..=3).contains(&parts.len()) {
+        return false;
+    }
+    parts.into_iter().all(|part| {
+        let Some((k, v)) = part.split_once('=') else {
+            return false;
+        };
+        matches!(k, "f" | "p" | "e")
+            && (1..=4).contains(&v.len())
+            && v.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SnapshotRaw {
+    video: Option<serde_json::Value>,
+    #[serde(default)]
+    has_player: bool,
+    #[serde(default)]
+    player_only: bool,
+    #[serde(default)]
+    pick: String,
+}
+
+fn parse_snapshot(raw: &str) -> (Option<Video>, bool, bool, String) {
+    if raw.len() > 8192 {
+        return (None, false, false, String::new());
+    }
+    let Ok(snap) = serde_json::from_str::<SnapshotRaw>(raw) else {
+        return (None, false, false, String::new());
+    };
+    let video = snap
+        .video
+        .and_then(|v| serde_json::from_value::<Video>(v).ok())
+        .and_then(validate_video);
+    let pick = if valid_pick(&snap.pick) {
+        snap.pick
+    } else {
+        String::new()
+    };
+    (video, snap.has_player, snap.player_only, pick)
+}
+
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Page {
     host: String,
     path: String,
     video: Option<Video>,
+    has_player: bool,
+    player_only: bool,
+    pick: String,
 }
 
 #[tauri::command]
@@ -244,17 +305,18 @@ pub async fn cinema_read(app: AppHandle, window: WebviewWindow) -> Result<Option
     };
     let (tx, mut rx) = oneshot::channel();
     let tx = std::sync::Mutex::new(Some(tx));
-    view.eval_with_callback("window.__bhCinema?.read() ?? null", move |raw| {
+    view.eval_with_callback("window.__bhCinema?.snapshot?.() ?? null", move |raw| {
         if let Some(tx) = tx.lock().unwrap().take() {
-            let _ = tx.send(parse_video(&raw));
+            let _ = tx.send(parse_snapshot(&raw));
         }
     })
     .map_err(|e| e.to_string())?;
-    let video = tokio::time::timeout(Duration::from_secs(2), &mut rx)
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .flatten();
+    let (video, has_player, player_only, pick) =
+        tokio::time::timeout(Duration::from_secs(2), &mut rx)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or((None, false, false, String::new()));
     if view.url().ok().as_ref() != Some(&url) {
         return Ok(None);
     }
@@ -262,7 +324,43 @@ pub async fn cinema_read(app: AppHandle, window: WebviewWindow) -> Result<Option
         host,
         path: url.path().to_owned(),
         video,
+        has_player,
+        player_only,
+        pick,
     }))
+}
+
+#[tauri::command]
+pub async fn cinema_player_only(
+    app: AppHandle,
+    window: WebviewWindow,
+    enabled: bool,
+) -> Result<(), String> {
+    check_main(&window)?;
+    if let Some(view) = app.get_webview_window(LABEL) {
+        let flag = if enabled { "true" } else { "false" };
+        view.eval(format!("window.__bhCinema?.setPlayerOnly?.({flag})"))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn cinema_apply_pick(
+    app: AppHandle,
+    window: WebviewWindow,
+    pick: String,
+) -> Result<(), String> {
+    check_main(&window)?;
+    if pick.is_empty() || !valid_pick(&pick) {
+        return Err("Некорректный выбор серии".into());
+    }
+    if let Some(view) = app.get_webview_window(LABEL) {
+        let value = serde_json::json!(pick);
+        view.eval(format!("window.__bhCinema?.applyPick?.({value})"))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// Команда адресуется конкретному проигрывателю, а не следующему ролику на странице.
@@ -339,5 +437,36 @@ mod tests {
         assert!(parse_video(&sample.replace("v123", "v();")).is_none());
         assert!(parse_video("null").is_none());
         assert!(parse_video(&"x".repeat(8192)).is_none());
+    }
+
+    #[test]
+    fn parse_snapshot_handles_player_flags_and_video_validation() {
+        assert!(valid_pick(""));
+        assert!(valid_pick("f=2,p=0"));
+        assert!(valid_pick("f=1,p=0,e=12"));
+        assert!(!valid_pick("x=1"));
+        assert!(!valid_pick("f=1;alert(1)"));
+        assert!(!valid_pick("f=12345"));
+
+        let with_video = r#"{"video":{"key":"v123","position":20,"duration":600,"paused":true,"title":"Фильм"},"hasPlayer":true,"playerOnly":true,"pick":"f=2,p=0"}"#;
+        let (video, has_player, player_only, pick) = parse_snapshot(with_video);
+        assert!(video.is_some());
+        assert!(has_player);
+        assert!(player_only);
+        assert_eq!(pick, "f=2,p=0");
+
+        let no_video = r#"{"video":null,"hasPlayer":true,"playerOnly":true}"#;
+        let (video, has_player, player_only, pick) = parse_snapshot(no_video);
+        assert!(video.is_none());
+        assert!(has_player);
+        assert!(player_only);
+        assert_eq!(pick, "");
+
+        let bad_video = r#"{"video":{"key":"bad!","position":1,"duration":60,"paused":false,"title":"X"},"hasPlayer":true,"playerOnly":false,"pick":"bad=1"}"#;
+        let (video, has_player, player_only, pick) = parse_snapshot(bad_video);
+        assert!(video.is_none());
+        assert!(has_player);
+        assert!(!player_only);
+        assert_eq!(pick, "");
     }
 }

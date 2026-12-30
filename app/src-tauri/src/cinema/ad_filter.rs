@@ -33,12 +33,22 @@ fn classify(address: &str) -> Action {
     // Фильтруем только известные адреса и конечные точки рекламных плееров.
     // Слова в названии фильма и в параметрах ссылки не являются признаком рекламы.
     let endpoint = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
-    if matches!(endpoint, "vast.xml" | "vast.php" | "getvast")
-        || matches!(
-            path.as_str(),
-            "/vast" | "/vast/" | "/api/vast" | "/ads/vast"
-        )
-        || host.starts_with("vast.")
+    if matches!(
+        endpoint,
+        "vast.xml"
+            | "vast.php"
+            | "getvast"
+            | "get_vast"
+            | "load-xml"
+            | "ad-xml"
+            | "preroll.xml"
+            | "vast2"
+            | "vast3"
+            | "vast4"
+    ) || matches!(
+        path.as_str(),
+        "/vast" | "/vast/" | "/api/vast" | "/ads/vast" | "/load-xml" | "/load-xml/" | "/ad-xml" | "/ad-xml/"
+    ) || host.starts_with("vast.")
     {
         return Action::EmptyVast;
     }
@@ -63,6 +73,8 @@ fn classify(address: &str) -> Action {
         "vastroll.ru",
         "videonow.ru",
         "vidroll.ru",
+        "videoroll.net",
+        "vuegenesisvue.com",
     ];
     if AD_HOSTS
         .iter()
@@ -149,6 +161,7 @@ mod tests {
             "https://ads.doubleclick.net/banner",
             "https://an.yandex.ru/system/context.js",
             "https://example.test/js/popunder.js?x=5",
+            "https://videoroll.net/js/roll.js",
         ] {
             assert_eq!(classify(url), Action::Empty);
         }
@@ -156,6 +169,8 @@ mod tests {
             "https://ad.test/VAST.xml?roll=1",
             "https://example.test/api/vast",
             "https://vast.example.test/player?id=22",
+            "https://vuegenesisvue.com/load-xml/?id=314411&roll=pre&dcc=1&maximp=2",
+            "https://any-ad-domain.test/ad-xml/?id=1",
         ] {
             assert_eq!(classify(url), Action::EmptyVast);
         }
