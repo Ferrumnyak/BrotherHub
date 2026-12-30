@@ -16,7 +16,7 @@ x-bounded-logs: &bounded-logs
 services:
   server:
     logging: *bounded-logs
-    image: ghcr.io/ferrumnyak/brotherwatch-server:latest
+    image: ghcr.io/ferrumnyak/brotherwatch-server:${SERVER_TAG:-latest}
     restart: unless-stopped
     environment:
       BROTHERWATCH_ADDR: 0.0.0.0:8080

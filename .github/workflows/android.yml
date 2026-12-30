@@ -1,0 +1,129 @@
+name: BrotherHub · Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Архитектура APK
+        type: choice
+        default: both
+        options:
+          - both
+          - aarch64
+          - armv7
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Сборка Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+      - name: Подготовить Rust (Android)
+        id: rust
+        run: |
+          set -euo pipefail
+          rustup target add aarch64-linux-android armv7-linux-androideabi
+          echo "version=$(rustc --version)" >> "$GITHUB_OUTPUT"
+      - name: Подготовить Android SDK и NDK
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          export ANDROID_HOME="$SDK_ROOT"
+          SDKMANAGER=$(command -v sdkmanager || find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | sort | tail -n 1 || true)
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager не найден в $SDK_ROOT" >&2
+            exit 1
+          fi
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          if [ ! -d "$SDK_ROOT/platforms/android-37" ]; then
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-37"
+          fi
+          NDK_DIR=$(find "$SDK_ROOT/ndk" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -z "$NDK_DIR" ]; then
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" "ndk;27.2.12479018"
+            NDK_DIR="$SDK_ROOT/ndk/27.2.12479018"
+          fi
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+      - name: Кэш Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: android-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: |
+            android-${{ steps.rust.outputs.version }}-
+      - name: Установить зависимости и прогнать тесты
+        run: |
+          set -euo pipefail
+          npm --prefix app ci --no-audit --no-fund
+          npm --prefix app test
+      - name: Собрать APK
+        env:
+          INPUT_TARGET: ${{ inputs.target }}
+        run: |
+          set -euo pipefail
+          case "$INPUT_TARGET" in
+            both) TARGETS=(aarch64 armv7) ;;
+            aarch64) TARGETS=(aarch64) ;;
+            armv7) TARGETS=(armv7) ;;
+            *) echo "Неизвестная цель: $INPUT_TARGET" >&2; exit 1 ;;
+          esac
+          npm --prefix app run tauri -- android build --ci --apk --split-per-abi --target "${TARGETS[@]}"
+      - name: Упаковать APK и контрольные суммы
+        id: package
+        env:
+          INPUT_TARGET: ${{ inputs.target }}
+        run: |
+          set -euo pipefail
+          ANDROID_VERSION=$(node -p "require('./app/src-tauri/tauri.android.conf.json').version")
+          APK_DIR="app/src-tauri/gen/android/app/build/outputs/apk"
+          OUT="release-android"
+          rm -rf "$OUT"
+          mkdir -p "$OUT"
+          if [ "$INPUT_TARGET" = "both" ] || [ "$INPUT_TARGET" = "aarch64" ]; then
+            ARM64=$(find "$APK_DIR" -type f -name '*arm64*release*.apk' | sort | head -n 1)
+            test -n "$ARM64"
+            cp "$ARM64" "$OUT/BrotherHub-${ANDROID_VERSION}-android.apk"
+          fi
+          if [ "$INPUT_TARGET" = "both" ] || [ "$INPUT_TARGET" = "armv7" ]; then
+            ARMV7=$(find "$APK_DIR" -type f -name '*-arm-release*.apk' | sort | head -n 1)
+            test -n "$ARMV7"
+            cp "$ARMV7" "$OUT/BrotherHub-${ANDROID_VERSION}-android-armv7.apk"
+          fi
+          cp docs/THIRD-PARTY.md "$OUT/"
+          (cd "$OUT" && sha256sum ./*.apk > SHA256.txt)
+          echo "folder=$OUT" >> "$GITHUB_OUTPUT"
+      - name: Сохранить APK для скачивания
+        uses: actions/upload-artifact@v4
+        with:
+          name: BrotherHub-android-${{ github.sha }}
+          path: ${{ steps.package.outputs.folder }}/
+          if-no-files-found: error
+          retention-days: 14

@@ -1,5 +1,6 @@
 # Собирает Docker-образ сервера и публикует его в GitHub Container Registry.
-# На сервере его потом скачивают командой `docker compose pull`.
+# На релизных тегах (v*, server-v*) и по кнопке Run workflow сразу выкатывает
+# контейнер server на VPS по SSH с проверкой /health и автоматическим откатом.
 
 name: Образ сервера
 
@@ -13,24 +14,75 @@ on:
       - "Cargo.lock"
       - "deploy/Dockerfile"
       - ".github/workflows/server-image.yml"
-  # Кнопка «Run workflow» на вкладке Actions — собрать вручную.
+    tags:
+      - "v*"
+      - "server-v*"
   workflow_dispatch:
+    inputs:
+      deploy:
+        description: Выкатить на сервер сразу после сборки
+        type: boolean
+        default: true
+      update_latest:
+        description: Обновить тег :latest
+        type: boolean
+        default: true
 
-permissions:
-  contents: read
-  packages: write
+concurrency:
+  group: server-image-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   IMAGE: ghcr.io/ferrumnyak/brotherwatch-server
 
 jobs:
   build:
+    name: Тесты и сборка Docker-образа
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      deploy_tag: ${{ steps.meta.outputs.deploy_tag }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Тесты сервера
         run: cargo test --locked -p brotherwatch-server -p brotherwatch-shared
+
+      - name: Вычислить теги образа
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+          UPDATE_LATEST: ${{ inputs.update_latest }}
+        run: |
+          set -euo pipefail
+          TAGS=("${IMAGE}:${SHA}")
+          if [[ "$REF" == refs/tags/* ]]; then
+            TAGS+=("${IMAGE}:${REF_NAME}" "${IMAGE}:latest")
+            DEPLOY_TAG="$REF_NAME"
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ "$UPDATE_LATEST" = "true" ]; then
+              TAGS+=("${IMAGE}:latest")
+            fi
+            DEPLOY_TAG="$SHA"
+          else
+            # Обычный push в main не перезаписывает :latest.
+            TAGS+=("${IMAGE}:main")
+            DEPLOY_TAG="$SHA"
+          fi
+          {
+            echo "deploy_tag=${DEPLOY_TAG}"
+            echo "tags<<__BH_TAGS_EOF__"
+            printf '%s\n' "${TAGS[@]}"
+            echo "__BH_TAGS_EOF__"
+          } >> "$GITHUB_OUTPUT"
+          printf 'Теги образа:\n%s\n' "${TAGS[*]}"
 
       - uses: docker/setup-buildx-action@v3
 
@@ -45,8 +97,129 @@ jobs:
           context: .
           file: deploy/Dockerfile
           push: true
-          tags: |
-            ${{ env.IMAGE }}:latest
-            ${{ env.IMAGE }}:${{ github.sha }}
+          tags: ${{ steps.meta.outputs.tags }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  deploy:
+    name: Выкатка сервера на VPS
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.deploy)
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - name: Проверить секреты деплоя
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+        run: |
+          set -euo pipefail
+          MISSING=()
+          [ -n "${DEPLOY_HOST:-}" ] || MISSING+=("DEPLOY_HOST")
+          [ -n "${DEPLOY_USER:-}" ] || MISSING+=("DEPLOY_USER")
+          [ -n "${DEPLOY_SSH_KEY:-}" ] || MISSING+=("DEPLOY_SSH_KEY")
+          [ -n "${DEPLOY_PATH:-}" ] || MISSING+=("DEPLOY_PATH")
+          if [ "${#MISSING[@]}" -gt 0 ]; then
+            echo "::error::Не заданы секреты окружения production: ${MISSING[*]}. См. docs/CICD.md."
+            exit 1
+          fi
+
+      - name: Обновить контейнер server по SSH (с проверкой и откатом)
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+          DEPLOY_HEALTH_URL: ${{ secrets.DEPLOY_HEALTH_URL }}
+          DEPLOY_TAG: ${{ needs.build.outputs.deploy_tag }}
+        run: |
+          set -euo pipefail
+          PORT="${DEPLOY_PORT:-22}"
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          KEY_FILE="$HOME/.ssh/deploy_key"
+          trap 'rm -f "$KEY_FILE"' EXIT
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$KEY_FILE"
+          chmod 600 "$KEY_FILE"
+          ssh-keyscan -p "$PORT" -H "$DEPLOY_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+
+          ssh -i "$KEY_FILE" -p "$PORT" -o BatchMode=yes "${DEPLOY_USER}@${DEPLOY_HOST}" \
+            bash -s -- "$DEPLOY_PATH" "$DEPLOY_TAG" "${DEPLOY_HEALTH_URL:-}" <<'EOF'
+            set -euo pipefail
+            DEPLOY_PATH="$1"
+            NEW_TAG="$2"
+            HEALTH_URL="$3"
+
+            cd "$DEPLOY_PATH"
+            test -f .env || { echo "Файл .env не найден в $DEPLOY_PATH" >&2; exit 1; }
+            if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+              git pull --ff-only || echo "::warning::Не удалось выполнить git pull --ff-only в $DEPLOY_PATH — продолжаю с текущим docker-compose.yml"
+            fi
+            if ! grep -q 'SERVER_TAG' docker-compose.yml; then
+              echo "::warning::В $DEPLOY_PATH/docker-compose.yml нет SERVER_TAG — обновите репозиторий на VPS, чтобы работали точные теги и откат."
+            fi
+
+            PREV_TAG=$(grep -E '^SERVER_TAG=' .env | tail -n 1 | cut -d= -f2- || true)
+            PREV_TAG="${PREV_TAG:-latest}"
+            PREV_HAD_KEY=0
+            if grep -qE '^SERVER_TAG=' .env; then
+              PREV_HAD_KEY=1
+            fi
+
+            set_tag() {
+              local tag="$1"
+              local tmp
+              tmp=$(mktemp)
+              grep -vE '^SERVER_TAG=' .env > "$tmp" || true
+              printf 'SERVER_TAG=%s\n' "$tag" >> "$tmp"
+              cat "$tmp" > .env
+              rm -f "$tmp"
+            }
+
+            rollback() {
+              echo "::warning::Откатываю сервер на тег ${PREV_TAG}..."
+              docker compose logs --tail=50 server || true
+              if [ "$PREV_HAD_KEY" = "1" ]; then
+                set_tag "$PREV_TAG"
+              else
+                tmp=$(mktemp)
+                grep -vE '^SERVER_TAG=' .env > "$tmp" || true
+                cat "$tmp" > .env
+                rm -f "$tmp"
+              fi
+              docker compose up -d server || true
+            }
+
+            echo "Выкатываю server:${NEW_TAG} (предыдущий: ${PREV_TAG})..."
+            set_tag "$NEW_TAG"
+            if ! (docker compose pull server && docker compose up -d server); then
+              rollback
+              exit 1
+            fi
+
+            if [ -n "$HEALTH_URL" ]; then
+              echo "Проверяю ${HEALTH_URL}..."
+              OK=0
+              for _ in $(seq 1 15); do
+                BODY=$(curl -fsS --max-time 5 "$HEALTH_URL" 2>/dev/null || true)
+                if [ "$BODY" = "ok" ]; then
+                  OK=1
+                  break
+                fi
+                sleep 2
+              done
+              if [ "$OK" != "1" ]; then
+                echo "::error::Проверка ${HEALTH_URL} не прошла."
+                rollback
+                exit 1
+              fi
+              echo "Проверка пройдена: ok"
+            fi
+            echo "Готово: server работает на теге ${NEW_TAG}"
+          EOF

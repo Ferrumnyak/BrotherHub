@@ -1,0 +1,85 @@
+name: BrotherHub · macOS universal
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-universal-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Сборка macOS (Apple Silicon + Intel)
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - name: Подготовить Rust (arm64 + x86_64)
+        id: rust
+        run: |
+          set -euo pipefail
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          echo "version=$(rustc --version)" >> "$GITHUB_OUTPUT"
+      - name: Кэш Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: macos-universal-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: |
+            macos-universal-${{ steps.rust.outputs.version }}-
+      - name: Установить зависимости и прогнать тесты
+        run: |
+          set -euo pipefail
+          npm --prefix app ci --no-audit --no-fund
+          npm --prefix app test
+      - name: Собрать универсальный BrotherHub.app
+        run: |
+          set -euo pipefail
+          npm --prefix app run tauri -- build --ci \
+            --target universal-apple-darwin \
+            --config src-tauri/tauri.bundle.json \
+            --config '{"bundle":{"createUpdaterArtifacts":false}}'
+      - name: Подписать ad-hoc и упаковать DMG
+        id: package
+        run: |
+          set -euo pipefail
+          VERSION=$(node -p "require('./app/src-tauri/tauri.conf.json').version")
+          APP="target/universal-apple-darwin/release/bundle/macos/BrotherHub.app"
+          test -d "$APP"
+          # Без ad-hoc подписи Apple Silicon считает скачанное приложение повреждённым.
+          codesign --force --deep --sign - "$APP"
+          OUT="release/checks/BrotherHub-${VERSION}-macos-universal"
+          rm -rf "$OUT"
+          mkdir -p "$OUT"
+          DMG="BrotherHub-${VERSION}-macos.dmg"
+          STAGE=$(mktemp -d)
+          trap 'rm -rf "$STAGE"' EXIT
+          cp -R "$APP" "$STAGE/"
+          ln -s /Applications "$STAGE/Программы"
+          hdiutil create -volname "BrotherHub" -srcfolder "$STAGE" -ov -format UDZO "$OUT/$DMG" >/dev/null
+          cp docs/THIRD-PARTY.md docs/CINEMA.md "$OUT/"
+          (cd "$OUT" && shasum -a 256 "$DMG" > SHA256.txt)
+          echo "folder=$OUT" >> "$GITHUB_OUTPUT"
+      - name: Сохранить DMG для скачивания
+        uses: actions/upload-artifact@v4
+        with:
+          name: BrotherHub-macos-universal-${{ github.sha }}
+          path: ${{ steps.package.outputs.folder }}/
+          if-no-files-found: error
+          retention-days: 14

@@ -1,0 +1,576 @@
+name: Релиз BrotherHub
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      windows:
+        description: Собрать Windows (setup + portable)
+        type: boolean
+        default: true
+      macos:
+        description: Собрать macOS (universal DMG + updater)
+        type: boolean
+        default: true
+      android:
+        description: Собрать Android (arm64 + armv7 APK)
+        type: boolean
+        default: true
+      notes:
+        description: Что нового (для latest.json и релиза)
+        type: string
+        default: ""
+      tag:
+        description: Тег релиза (по умолчанию v<версия из tauri.conf.json>)
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Подготовка параметров релиза
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.info.outputs.version }}
+      android_version: ${{ steps.info.outputs.android_version }}
+      tag: ${{ steps.info.outputs.tag }}
+      notes: ${{ steps.info.outputs.notes }}
+      build_windows: ${{ steps.info.outputs.build_windows }}
+      build_macos: ${{ steps.info.outputs.build_macos }}
+      build_android: ${{ steps.info.outputs.build_android }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Проверить версии и параметры
+        id: info
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_NOTES: ${{ inputs.notes }}
+          INPUT_WINDOWS: ${{ inputs.windows }}
+          INPUT_MACOS: ${{ inputs.macos }}
+          INPUT_ANDROID: ${{ inputs.android }}
+        run: |
+          set -euo pipefail
+          VERSION=$(node -p "require('./app/src-tauri/tauri.conf.json').version")
+          ANDROID_VERSION=$(node -p "require('./app/src-tauri/tauri.android.conf.json').version")
+          if [ "$EVENT_NAME" = "push" ]; then
+            TAG="$REF_NAME"
+            if [ "$TAG" != "v${VERSION}" ]; then
+              echo "::error::Тег ${TAG} не совпадает с версией ${VERSION} в app/src-tauri/tauri.conf.json"
+              exit 1
+            fi
+            BUILD_WINDOWS="true"
+            BUILD_MACOS="true"
+            BUILD_ANDROID="true"
+          else
+            TAG="${INPUT_TAG:-v${VERSION}}"
+            BUILD_WINDOWS="$INPUT_WINDOWS"
+            BUILD_MACOS="$INPUT_MACOS"
+            BUILD_ANDROID="$INPUT_ANDROID"
+          fi
+          {
+            echo "version=${VERSION}"
+            echo "android_version=${ANDROID_VERSION}"
+            echo "tag=${TAG}"
+            echo "build_windows=${BUILD_WINDOWS}"
+            echo "build_macos=${BUILD_MACOS}"
+            echo "build_android=${BUILD_ANDROID}"
+            echo "notes<<__BH_NOTES_EOF__"
+            printf '%s\n' "${INPUT_NOTES:-}"
+            echo "__BH_NOTES_EOF__"
+          } >> "$GITHUB_OUTPUT"
+          echo "Релиз ${VERSION} (Android ${ANDROID_VERSION}), тег ${TAG}"
+
+  windows:
+    name: Windows (setup + portable)
+    needs: prepare
+    if: needs.prepare.outputs.build_windows == 'true'
+    runs-on: windows-2025
+    environment: release
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - name: Подготовить Rust x64
+        id: rust
+        shell: pwsh
+        run: |
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --no-self-update
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "version=$(rustc --version)" >> $env:GITHUB_OUTPUT
+      - name: Кэш Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+            target/release
+          key: release-windows-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: |
+            release-windows-${{ steps.rust.outputs.version }}-
+      - name: Тесты интерфейса и Rust
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          npm.cmd --prefix app ci --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm.cmd --prefix app test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p brotherwatch --lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Собрать Windows-релиз
+        shell: pwsh
+        env:
+          SECRET_SERVER_URL: ${{ secrets.SERVER_URL }}
+          SECRET_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          SECRET_SIGNING_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:SECRET_SERVER_URL) {
+            $env:VITE_DEFAULT_SERVER = $env:SECRET_SERVER_URL
+          }
+          $tauriArgs = @('--prefix', 'app', 'run', 'tauri', '--', 'build', '--ci', '--config', 'src-tauri/tauri.bundle.json')
+          if ($env:SECRET_SIGNING_KEY) {
+            $env:TAURI_SIGNING_PRIVATE_KEY = $env:SECRET_SIGNING_KEY
+            $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = $env:SECRET_SIGNING_PASSWORD
+          } else {
+            Write-Host '::warning::Секрет TAURI_SIGNING_PRIVATE_KEY не задан — Windows-артефакт собран без подписи автообновления.'
+            $noUpdater = Join-Path $env:RUNNER_TEMP 'no-updater.json'
+            Set-Content -LiteralPath $noUpdater -Value '{"bundle":{"createUpdaterArtifacts":false}}' -Encoding utf8
+            $tauriArgs += @('--config', $noUpdater)
+          }
+          $tauriArgs += @('--', '--locked')
+          & npm.cmd @tauriArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Упаковать файлы Windows
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = 'release-out'
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+
+          $setup = "target/release/bundle/nsis/BrotherHub_$($env:VERSION)_x64-setup.exe"
+          if (-not (Test-Path -LiteralPath $setup)) { throw "Не найден установщик: $setup" }
+          $setupName = "BrotherHub-$($env:VERSION)-setup.exe"
+          Copy-Item -LiteralPath $setup -Destination "$out/$setupName" -Force
+
+          $exe = 'target/release/brotherwatch.exe'
+          if (-not (Test-Path -LiteralPath $exe)) { throw "Не найден $exe" }
+          $portableName = "BrotherHub-$($env:VERSION)-portable.exe"
+          Copy-Item -LiteralPath $exe -Destination "$out/$portableName" -Force
+
+          $stage = Join-Path $env:RUNNER_TEMP ('bh-portable-' + [guid]::NewGuid().ToString('N'))
+          $folder = Join-Path $stage 'BrotherHub'
+          New-Item -ItemType Directory -Force -Path $folder | Out-Null
+          Copy-Item -LiteralPath $exe -Destination "$folder/BrotherHub.exe"
+          Copy-Item -LiteralPath 'docs/THIRD-PARTY.md', 'docs/CINEMA.md' -Destination $folder
+          $zipName = "BrotherHub-$($env:VERSION)-portable.zip"
+          Compress-Archive -LiteralPath $folder -DestinationPath "$out/$zipName" -Force
+          Remove-Item -LiteralPath $stage -Recurse -Force
+
+          $meta = [ordered]@{
+            portable = [ordered]@{
+              file = $portableName
+              sha256 = (Get-FileHash -LiteralPath "$out/$portableName" -Algorithm SHA256).Hash.ToLower()
+            }
+          }
+          if (Test-Path -LiteralPath "$setup.sig") {
+            $meta.setup = [ordered]@{
+              file = $setupName
+              signature = (Get-Content -LiteralPath "$setup.sig" -Raw).Trim()
+            }
+          }
+          $meta | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath "$out/meta-windows.json" -Encoding utf8
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: release-out/
+          if-no-files-found: error
+          retention-days: 7
+
+  macos:
+    name: macOS (universal DMG)
+    needs: prepare
+    if: needs.prepare.outputs.build_macos == 'true'
+    runs-on: macos-15
+    environment: release
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - name: Подготовить Rust (arm64 + x86_64)
+        id: rust
+        run: |
+          set -euo pipefail
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          echo "version=$(rustc --version)" >> "$GITHUB_OUTPUT"
+      - name: Кэш Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: release-macos-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: |
+            release-macos-${{ steps.rust.outputs.version }}-
+      - name: Тесты интерфейса
+        run: |
+          set -euo pipefail
+          npm --prefix app ci --no-audit --no-fund
+          npm --prefix app test
+      - name: Собрать универсальный macOS-релиз
+        env:
+          SECRET_SERVER_URL: ${{ secrets.SERVER_URL }}
+          SECRET_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          SECRET_SIGNING_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "${SECRET_SERVER_URL:-}" ]; then
+            export VITE_DEFAULT_SERVER="$SECRET_SERVER_URL"
+          fi
+          EXTRA_ARGS=()
+          if [ -n "${SECRET_SIGNING_KEY:-}" ]; then
+            export TAURI_SIGNING_PRIVATE_KEY="$SECRET_SIGNING_KEY"
+            export TAURI_SIGNING_PRIVATE_KEY_PASSWORD="${SECRET_SIGNING_PASSWORD:-}"
+          else
+            echo "::warning::Секрет TAURI_SIGNING_PRIVATE_KEY не задан — macOS-артефакт собран без подписи автообновления."
+            EXTRA_ARGS=(--config '{"bundle":{"createUpdaterArtifacts":false}}')
+          fi
+          npm --prefix app run tauri -- build --ci \
+            --target universal-apple-darwin \
+            --config src-tauri/tauri.bundle.json \
+            ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+      - name: Подписать ad-hoc и упаковать DMG
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          BUNDLE="target/universal-apple-darwin/release/bundle/macos"
+          APP="$BUNDLE/BrotherHub.app"
+          test -d "$APP"
+          codesign --force --deep --sign - "$APP"
+          OUT="release-out"
+          rm -rf "$OUT"
+          mkdir -p "$OUT"
+          DMG="BrotherHub-${VERSION}-macos.dmg"
+          STAGE=$(mktemp -d)
+          trap 'rm -rf "$STAGE"' EXIT
+          cp -R "$APP" "$STAGE/"
+          ln -s /Applications "$STAGE/Программы"
+          hdiutil create -volname "BrotherHub" -srcfolder "$STAGE" -ov -format UDZO "$OUT/$DMG" >/dev/null
+          if [ -f "$BUNDLE/BrotherHub.app.tar.gz" ] && [ -f "$BUNDLE/BrotherHub.app.tar.gz.sig" ]; then
+            TGZ="BrotherHub-${VERSION}-macos.app.tar.gz"
+            cp "$BUNDLE/BrotherHub.app.tar.gz" "$OUT/$TGZ"
+            cp "$BUNDLE/BrotherHub.app.tar.gz.sig" "$OUT/$TGZ.sig"
+            SIG_PATH="$OUT/$TGZ.sig" TGZ_NAME="$TGZ" node -e '
+              const fs = require("fs");
+              const signature = fs.readFileSync(process.env.SIG_PATH, "utf8").trim();
+              fs.writeFileSync("release-out/meta-macos.json", JSON.stringify({
+                file: process.env.TGZ_NAME,
+                signature,
+              }, null, 2) + "\n");
+            '
+          else
+            node -e '
+              require("fs").writeFileSync("release-out/meta-macos.json", JSON.stringify({ file: null, signature: null }, null, 2) + "\n");
+            '
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: release-out/
+          if-no-files-found: error
+          retention-days: 7
+
+  android:
+    name: Android (arm64 + armv7 APK)
+    needs: prepare
+    if: needs.prepare.outputs.build_android == 'true'
+    runs-on: ubuntu-latest
+    environment: release
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+      - name: Подготовить Rust (Android)
+        id: rust
+        run: |
+          set -euo pipefail
+          rustup target add aarch64-linux-android armv7-linux-androideabi
+          echo "version=$(rustc --version)" >> "$GITHUB_OUTPUT"
+      - name: Подготовить Android SDK и NDK
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          export ANDROID_HOME="$SDK_ROOT"
+          SDKMANAGER=$(command -v sdkmanager || find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | sort | tail -n 1 || true)
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager не найден в $SDK_ROOT" >&2
+            exit 1
+          fi
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          if [ ! -d "$SDK_ROOT/platforms/android-37" ]; then
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-37"
+          fi
+          NDK_DIR=$(find "$SDK_ROOT/ndk" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -z "$NDK_DIR" ]; then
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" "ndk;27.2.12479018"
+            NDK_DIR="$SDK_ROOT/ndk/27.2.12479018"
+          fi
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+      - name: Кэш Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: release-android-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: |
+            release-android-${{ steps.rust.outputs.version }}-
+      - name: Подготовить ключ подписи Android (если заданы секреты)
+        id: signing
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "${KEYSTORE_B64:-}" ] && [ -n "${STORE_PASS:-}" ] && [ -n "${KEY_ALIAS:-}" ] && [ -n "${KEY_PASS:-}" ]; then
+            KEY_FILE="${RUNNER_TEMP}/brotherhub-release.jks"
+            printf '%s' "$KEYSTORE_B64" | base64 -d > "$KEY_FILE"
+            KEY_FILE="$KEY_FILE" STORE_PASS="$STORE_PASS" KEY_ALIAS="$KEY_ALIAS" KEY_PASS="$KEY_PASS" node -e '
+              const fs = require("fs");
+              const content = [
+                "storeFile=" + process.env.KEY_FILE,
+                "storePassword=" + process.env.STORE_PASS,
+                "keyAlias=" + process.env.KEY_ALIAS,
+                "keyPassword=" + process.env.KEY_PASS,
+              ].join("\n") + "\n";
+              fs.writeFileSync("app/src-tauri/gen/android/keystore.properties", content, "utf8");
+            '
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Секреты подписи Android не заданы полностью — APK соберётся без релизной подписи и не попадёт в latest.json."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Тесты интерфейса и сборка APK
+        env:
+          SECRET_SERVER_URL: ${{ secrets.SERVER_URL }}
+        run: |
+          set -euo pipefail
+          if [ -n "${SECRET_SERVER_URL:-}" ]; then
+            export VITE_DEFAULT_SERVER="$SECRET_SERVER_URL"
+          fi
+          npm --prefix app ci --no-audit --no-fund
+          npm --prefix app test
+          npm --prefix app run tauri -- android build --ci --apk --split-per-abi --target aarch64 armv7
+      - name: Упаковать APK
+        env:
+          ANDROID_VERSION: ${{ needs.prepare.outputs.android_version }}
+          SIGNED: ${{ steps.signing.outputs.signed }}
+        run: |
+          set -euo pipefail
+          APK_DIR="app/src-tauri/gen/android/app/build/outputs/apk"
+          OUT="release-out"
+          rm -rf "$OUT"
+          mkdir -p "$OUT"
+          if [ "$SIGNED" = "true" ]; then
+            ARM64=$(find "$APK_DIR" -type f -name '*arm64*release*.apk' ! -name '*unsigned*' | sort | head -n 1)
+            ARMV7=$(find "$APK_DIR" -type f -name '*-arm-release*.apk' ! -name '*unsigned*' | sort | head -n 1)
+            test -n "$ARM64"
+            test -n "$ARMV7"
+            ARM64_NAME="BrotherHub-${ANDROID_VERSION}-android.apk"
+            ARMV7_NAME="BrotherHub-${ANDROID_VERSION}-android-armv7.apk"
+            cp "$ARM64" "$OUT/$ARM64_NAME"
+            cp "$ARMV7" "$OUT/$ARMV7_NAME"
+            ARM64_NAME="$ARM64_NAME" ARMV7_NAME="$ARMV7_NAME" node -e '
+              require("fs").writeFileSync("release-out/meta-android.json", JSON.stringify({
+                signed: true,
+                version: process.env.ANDROID_VERSION,
+                arm64: process.env.ARM64_NAME,
+                armv7: process.env.ARMV7_NAME,
+              }, null, 2) + "\n");
+            '
+          else
+            ARM64=$(find "$APK_DIR" -type f -name '*arm64*release*.apk' | sort | head -n 1)
+            ARMV7=$(find "$APK_DIR" -type f -name '*-arm-release*.apk' | sort | head -n 1)
+            test -n "$ARM64"
+            test -n "$ARMV7"
+            cp "$ARM64" "$OUT/BrotherHub-${ANDROID_VERSION}-android-unsigned.apk"
+            cp "$ARMV7" "$OUT/BrotherHub-${ANDROID_VERSION}-android-armv7-unsigned.apk"
+            node -e '
+              require("fs").writeFileSync("release-out/meta-android.json", JSON.stringify({ signed: false }, null, 2) + "\n");
+            '
+          fi
+      - name: Удалить временные файлы подписи Android
+        if: always()
+        run: |
+          rm -f "${RUNNER_TEMP}/brotherhub-release.jks" app/src-tauri/gen/android/keystore.properties
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: release-out/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Черновик релиза и latest.json
+    needs: [prepare, windows, macos, android]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && (needs.windows.result == 'success' || needs.macos.result == 'success' || needs.android.result == 'success') }}
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    timeout-minutes: 15
+    steps:
+      - name: Скачать артефакты платформ
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist-release
+      - name: Собрать latest.json
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          NOTES: ${{ needs.prepare.outputs.notes }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const dir = "dist-release";
+            const version = process.env.VERSION;
+            const tag = process.env.TAG;
+            const notes = process.env.NOTES || "";
+            const base = `https://github.com/${process.env.REPO}/releases/download/${tag}`;
+
+            const readMeta = (name) => {
+              const p = path.join(dir, name);
+              return fs.existsSync(p) ? JSON.parse(fs.readFileSync(p, "utf8")) : null;
+            };
+
+            const win = readMeta("meta-windows.json");
+            const mac = readMeta("meta-macos.json");
+            const android = readMeta("meta-android.json");
+
+            const platforms = {};
+            if (win?.setup?.file && win?.setup?.signature) {
+              platforms["windows-x86_64"] = {
+                signature: win.setup.signature,
+                url: `${base}/${win.setup.file}`,
+              };
+            }
+            if (mac?.file && mac?.signature) {
+              const entry = { signature: mac.signature, url: `${base}/${mac.file}` };
+              platforms["darwin-aarch64"] = entry;
+              platforms["darwin-x86_64"] = entry;
+            }
+
+            const hasUpdates = Object.keys(platforms).length > 0 || Boolean(win?.portable?.file) || Boolean(android?.signed);
+            if (hasUpdates) {
+              const latest = {
+                version,
+                notes,
+                pub_date: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
+                platforms,
+              };
+              if (win?.portable?.file && win?.portable?.sha256) {
+                latest.portable = {
+                  url: `${base}/${win.portable.file}`,
+                  sha256: win.portable.sha256,
+                };
+              }
+              if (android?.signed && android.arm64) {
+                latest.android = {
+                  version: android.version,
+                  url: `${base}/${android.arm64}`,
+                };
+                if (android.armv7) latest.android.url_armv7 = `${base}/${android.armv7}`;
+              }
+              fs.writeFileSync(path.join(dir, "latest.json"), JSON.stringify(latest, null, 2) + "\n");
+              console.log("Создан latest.json");
+            } else {
+              console.log("Нет подписанных артефактов для latest.json — пропускаю.");
+            }
+
+            for (const name of ["meta-windows.json", "meta-macos.json", "meta-android.json"]) {
+              const p = path.join(dir, name);
+              if (fs.existsSync(p)) fs.unlinkSync(p);
+            }
+          '
+          ls -la dist-release
+      - name: Создать или обновить черновик релиза на GitHub
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          NOTES: ${{ needs.prepare.outputs.notes }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          FILES=(dist-release/*)
+          if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+            echo "Обновляю файлы в существующем релизе ${TAG}..."
+            gh release upload "$TAG" -R "$REPO" --clobber "${FILES[@]}"
+          else
+            echo "Создаю черновик релиза ${TAG}..."
+            gh release create "$TAG" -R "$REPO" \
+              --draft \
+              --target "$SHA" \
+              --title "BrotherHub ${VERSION}" \
+              --notes "${NOTES}" \
+              "${FILES[@]}"
+          fi

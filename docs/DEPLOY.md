@@ -121,15 +121,16 @@ docker compose logs -f      # выйти — Ctrl+C
 
 ## Обновление
 
-После каждого `git push` с изменениями сервера GitHub собирает новый образ.
-На сервере:
+При пуше тега `v*` / `server-v*` или запуске **Actions → Образ сервера → Run workflow** сервер обновляется автоматически с проверкой `/health` и откатом (настройка секретов описана в [CICD.md](CICD.md)).
+
+Вручную на сервере:
 
 ```bash
 cd Brotherwatch
 git pull
 cd deploy
-docker compose pull
-docker compose up -d
+docker compose pull server
+docker compose up -d server
 ```
 
 Во время перезапуска все на пару секунд потеряют связь, приложение
