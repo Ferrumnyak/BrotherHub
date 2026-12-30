@@ -19,12 +19,90 @@ const SCRIPT: &str = concat!(
     include_str!("cinema.js")
 );
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SiteKind {
+    LordFilm,
+    Zona,
+}
+
+const BLOCKED_TLDS: &[&str] = &[
+    "localhost",
+    "local",
+    "internal",
+    "home",
+    "lan",
+    "arpa",
+    "invalid",
+    "test",
+    "example",
+];
+const SECOND_LEVEL_SUFFIXES: &[&str] = &["co", "com", "net", "org", "pp"];
+
+fn site_kind_for_host(host: &str) -> Option<SiteKind> {
+    if !(4..=253).contains(&host.len()) {
+        return None;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if !(2..=5).contains(&labels.len()) {
+        return None;
+    }
+    for label in &labels {
+        let bytes = label.as_bytes();
+        if bytes.is_empty()
+            || bytes.len() > 63
+            || !bytes[0].is_ascii_alphanumeric()
+            || !bytes[bytes.len() - 1].is_ascii_alphanumeric()
+            || !bytes
+                .iter()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+            || label.starts_with("xn--")
+        {
+            return None;
+        }
+    }
+    let tld = labels[labels.len() - 1];
+    if !(2..=24).contains(&tld.len())
+        || !tld.bytes().all(|b| b.is_ascii_lowercase())
+        || BLOCKED_TLDS.contains(&tld)
+    {
+        return None;
+    }
+    let sld = if labels.len() >= 3
+        && tld.len() == 2
+        && SECOND_LEVEL_SUFFIXES.contains(&labels[labels.len() - 2])
+    {
+        labels[labels.len() - 3]
+    } else {
+        labels[labels.len() - 2]
+    };
+    if sld.contains("lordfilm") || sld.contains("filmlord") {
+        return Some(SiteKind::LordFilm);
+    }
+    if sld.split('-').any(|part| {
+        part.strip_prefix("zona").is_some_and(|rest| {
+            rest.is_empty()
+                || rest.bytes().all(|b| b.is_ascii_digit())
+                || matches!(rest, "tv" | "film" | "films" | "kino" | "plus" | "hd")
+        })
+    }) {
+        return Some(SiteKind::Zona);
+    }
+    None
+}
+
+fn site_kind(url: &Url) -> Option<SiteKind> {
+    if url.scheme() != "https"
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    url.host_str().and_then(site_kind_for_host)
+}
+
 fn allowed(url: &Url) -> bool {
-    url.scheme() == "https"
-        && matches!(url.host_str(), Some("filmlord.tv" | "ru8.zona-tv.link"))
-        && url.port().is_none()
-        && url.username().is_empty()
-        && url.password().is_none()
+    site_kind(url).is_some()
 }
 
 fn check_main(window: &WebviewWindow) -> Result<(), String> {
@@ -43,9 +121,9 @@ pub async fn cinema_open(
 ) -> Result<(), String> {
     check_main(&window)?;
     let url = Url::parse(&url).map_err(|_| "Некорректный адрес кинотеатра")?;
-    if !allowed(&url) {
+    let Some(kind) = site_kind(&url) else {
         return Err("Этот адрес не входит в список кинотеатров".into());
-    }
+    };
     let _turn = open_lock().lock().await;
     let main = main_window(&app)?;
     let data = app
@@ -53,8 +131,6 @@ pub async fn cinema_open(
         .app_local_data_dir()
         .map_err(|e| e.to_string())?
         .join(LABEL);
-    let origin = url.origin();
-    let popup_origin = origin.clone();
     let handle = app.clone();
     // В Windows сначала подключаем фильтр WebView2, а затем загружаем страницу.
     #[cfg(windows)]
@@ -67,12 +143,12 @@ pub async fn cinema_open(
         .incognito(true)
         .initialization_script_for_all_frames(SCRIPT)
         .on_navigation(move |next| {
-            next.as_str() == "about:blank" || (allowed(next) && next.origin() == origin)
+            next.as_str() == "about:blank" || site_kind(next) == Some(kind)
         })
         .on_download(|_, _| false)
         .on_new_window(move |next, _| {
             // Карточки с target="_blank" открываем в том же окне.
-            if allowed(&next) && next.origin() == popup_origin {
+            if site_kind(&next) == Some(kind) {
                 let app = handle.clone();
                 tauri::async_runtime::spawn(async move {
                     if let Some(view) = app.get_webview_window(LABEL) {
@@ -148,6 +224,7 @@ fn parse_video(raw: &str) -> Option<Video> {
 
 #[derive(Serialize)]
 pub struct Page {
+    host: String,
     path: String,
     video: Option<Video>,
 }
@@ -162,6 +239,9 @@ pub async fn cinema_read(app: AppHandle, window: WebviewWindow) -> Result<Option
     if !allowed(&url) {
         return Ok(None);
     }
+    let Some(host) = url.host_str().map(str::to_owned) else {
+        return Ok(None);
+    };
     let (tx, mut rx) = oneshot::channel();
     let tx = std::sync::Mutex::new(Some(tx));
     view.eval_with_callback("window.__bhCinema?.read() ?? null", move |raw| {
@@ -179,6 +259,7 @@ pub async fn cinema_read(app: AppHandle, window: WebviewWindow) -> Result<Option
         return Ok(None);
     }
     Ok(Some(Page {
+        host,
         path: url.path().to_owned(),
         video,
     }))
@@ -210,24 +291,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_exact_cinema_hosts() {
-        for url in [
-            "https://filmlord.tv/movie/",
-            "https://ru8.zona-tv.link/~bd-11-12",
+    fn allow_cinema_hosts_and_mirrors() {
+        for (url, expected) in [
+            ("https://filmlord.tv/movie/", SiteKind::LordFilm),
+            (
+                "https://harry-potteer-lordfilm.ru/?ysclid=myaksw2rwk175506409",
+                SiteKind::LordFilm,
+            ),
+            ("https://lordfilm.com.ua/", SiteKind::LordFilm),
+            ("https://ru8.zona-tv.link/~bd-11-12", SiteKind::Zona),
+            ("https://ru9.zona-tv.link/", SiteKind::Zona),
+            ("https://w140.zona.plus/movies/1", SiteKind::Zona),
         ] {
-            assert!(allowed(&Url::parse(url).unwrap()));
+            let parsed = Url::parse(url).unwrap();
+            assert_eq!(site_kind(&parsed), Some(expected), "{url}");
+            assert!(allowed(&parsed), "{url}");
         }
         for url in [
             "http://filmlord.tv/",
             "https://filmlord.tv.example.org/",
-            "https://ru7.zona-tv.link/",
+            "https://lordfilm.evil.co.uk/",
+            "https://zona.evil.org/",
+            "https://arizona.edu/",
+            "https://ozon.ru/",
+            "https://lordfilm.localhost/",
+            "https://lordfilm.local/",
+            "https://xn--lordfilm-test.ru/",
             "https://user@filmlord.tv/",
             "https://filmlord.tv:9000/",
             "https://127.0.0.1/",
             "file:///test",
         ] {
-            assert!(!allowed(&Url::parse(url).unwrap()));
+            assert!(
+                !Url::parse(url).is_ok_and(|parsed| allowed(&parsed)),
+                "{url}"
+            );
         }
+        assert!(site_kind_for_host("xn--lordfilm-test.ru").is_none());
     }
 
     #[test]

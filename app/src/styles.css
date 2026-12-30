@@ -2563,6 +2563,13 @@ button.browse-open.active {
   font-size: 14px;
 }
 
+.cinema-name-text {
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .browser-bar:has(.cinema-name) {
   flex-wrap: wrap;
   height: auto;

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
-  cinemaMedia, cinemaRoom, positionAt, shouldSync,
+  cinemaDefaultHost, cinemaMedia, cinemaRoom, positionAt, shouldSync,
   type Cinema, type Snapshot, type TimedState, type WebVideo,
 } from "./cinema";
 import type { ClientMsg, PlaybackState } from "./protocol";
@@ -9,11 +9,20 @@ import type { ClientMsg, PlaybackState } from "./protocol";
 interface Binding {
   media: string;
   key: string;
+  host: string;
   path: string;
   duration: number;
   last: TimedState | null;
   held: boolean;
   pendingUntil: number;
+}
+
+function safeHostname(raw: string, fallback: string) {
+  try {
+    return new URL(raw).hostname || fallback;
+  } catch {
+    return fallback;
+  }
 }
 
 function send(msg: ClientMsg) {
@@ -26,8 +35,9 @@ function follow(key: string, position: number, paused: boolean) {
 
 /** Кнопка явно привязывает конкретный проигрыватель к текущей комнате.
  *  Одно только открытие страницы никогда не меняет общее видео. */
-export function CinemaBar({ site, isHost, playback, viewers, confirmed }: {
+export function CinemaBar({ site, url, isHost, playback, viewers, confirmed }: {
   site: Cinema;
+  url: string;
   isHost: boolean;
   playback: PlaybackState | null;
   viewers: number;
@@ -46,7 +56,9 @@ export function CinemaBar({ site, isHost, playback, viewers, confirmed }: {
   }
   const shared = cinemaRoom(playback?.media ?? null);
   const video = page?.video;
-  const matches = shared?.site.id === site.id && new URL(shared.url).pathname === page?.path;
+  const matches = shared?.site.id === site.id
+    && shared.host === page?.host
+    && new URL(shared.url).pathname === page?.path;
 
   function stop(message: string, clear: boolean) {
     const current = binding.current;
@@ -61,10 +73,12 @@ export function CinemaBar({ site, isHost, playback, viewers, confirmed }: {
   }
 
   function start(snapshot: Snapshot, selected: WebVideo) {
-    const media = isHost ? cinemaMedia(site, snapshot.path, selected.title) : playback?.media;
+    const media = isHost
+      ? cinemaMedia(site, snapshot.path, selected.title, snapshot.host)
+      : playback?.media;
     if (!media || (!isHost && !matches)) return;
     const current: Binding = {
-      key: selected.key, media, path: snapshot.path, duration: selected.duration,
+      key: selected.key, media, host: snapshot.host, path: snapshot.path, duration: selected.duration,
       last: null, held: false, pendingUntil: isHost ? performance.now() + 5000 : 0,
     };
     binding.current = current;
@@ -102,7 +116,7 @@ export function CinemaBar({ site, isHost, playback, viewers, confirmed }: {
         return;
       }
       current.pendingUntil = 0;
-      if (snapshot && snapshot.path !== current.path) {
+      if (snapshot && (snapshot.host !== current.host || snapshot.path !== current.path)) {
         stop("Видео сменилось. Подключи его заново", true);
         return;
       }
@@ -164,11 +178,14 @@ export function CinemaBar({ site, isHost, playback, viewers, confirmed }: {
     : active ? (isHost ? hostStatus : "Синхронно с ведущим")
     : !video ? "Запусти фильм на сайте"
     : !isHost && !matches ? "Личный просмотр" : video.title || "Видео найдено");
+  const defaultHost = cinemaDefaultHost(site);
+  const activeHost = page?.host || safeHostname(url, defaultHost);
+  const label = activeHost === defaultHost ? site.title : activeHost;
   return (
     <>
-      <span className="cinema-name" title={new URL(site.home).hostname}>
+      <span className="cinema-name" title={activeHost}>
         <span className="site-mark" style={{ background: site.color }}>{site.mark}</span>
-        {site.title}
+        <span className="cinema-name-text">{label}</span>
       </span>
       <span className="browser-hint" title={status}>{status}</span>
       {waiting && video && (

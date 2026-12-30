@@ -36,7 +36,7 @@ import {
   type VoiceAccess,
 } from "./protocol";
 import { pageTitle, SITES, siteOf, videoLink, type Site } from "./browse";
-import { CINEMAS, cinemaPage, cinemaRoom, type CinemaPage } from "./cinema";
+import { CINEMAS, cinemaDefaultHost, cinemaPage, cinemaRoom, type CinemaPage } from "./cinema";
 import { CinemaBar } from "./CinemaBar";
 import { EMOJI_GROUPS, recentEmoji, rememberEmoji } from "./emoji";
 import { savedTheme, setTheme, THEMES, type ThemeId } from "./theme";
@@ -3410,18 +3410,21 @@ export default function App() {
             </button>
           </div>
         )}
-        {!fullscreen && !mini && webRoom && !webCinema && (
-          <div className="notice">
-            <span>
-              {webRoom.title} · {IS_ANDROID ? "Просмотр сайта доступен на компьютере" : "Запусти тот же фильм и выбери ту же серию"}
-            </span>
-            {!IS_ANDROID && (
-              <button className="primary" onClick={() => setBrowsing(webRoom)}>
-                Открыть {webRoom.site.title}
-              </button>
-            )}
-          </div>
-        )}
+        {!fullscreen && !mini && webRoom && !webCinema && (() => {
+          const isMirror = webRoom.host !== cinemaDefaultHost(webRoom.site);
+          return (
+            <div className="notice">
+              <span>
+                {webRoom.title}{isMirror ? ` (${webRoom.host})` : ""} · {IS_ANDROID ? "Просмотр сайта доступен на компьютере" : "Запусти тот же фильм и выбери ту же серию"}
+              </span>
+              {!IS_ANDROID && (
+                <button className="primary" title={webRoom.url} onClick={() => setBrowsing(webRoom)}>
+                  Открыть {isMirror ? webRoom.host : webRoom.site.title}
+                </button>
+              )}
+            </div>
+          );
+        })()}
         {!fullscreen && !mini && needsFile && (
           <div className="notice">
             <span>
@@ -3465,7 +3468,7 @@ export default function App() {
               </>
             )}
             {webCinema ? (
-              <CinemaBar site={webCinema.site} playback={playback} isHost={isHost}
+              <CinemaBar key={webCinema.url} site={webCinema.site} url={webCinema.url} playback={playback} isHost={isHost}
                 viewers={cinemaViewers.length}
                 confirmed={cinemaViewers.filter((member) => loadedBy.get(member.id) === media).length}
               />

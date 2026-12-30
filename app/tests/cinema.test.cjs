@@ -12,15 +12,26 @@ const { outputText } = ts.transpileModule(source, {
 });
 const cinema = {};
 new Function("exports", outputText)(cinema);
-const { CINEMAS, cinemaPage, cinemaRoom, cinemaMedia, shouldSync, positionAt } = cinema;
+const { CINEMAS, cinemaDefaultHost, cinemaPage, cinemaRoom, cinemaMedia, shouldSync, positionAt } = cinema;
 
-test("Открываются только два заданных HTTPS-адреса и их страницы", () => {
+test("Открываются основные адреса LordFilm и Zona, а также их зеркала", () => {
   for (const site of CINEMAS) assert.equal(cinemaPage(site.home).site, site);
+  assert.equal(
+    cinemaPage("https://harry-potteer-lordfilm.ru/?ysclid=myaksw2rwk175506409").site.id,
+    "lordfilm",
+  );
+  assert.equal(cinemaPage("https://ru9.zona-tv.link/").site.id, "zona");
+  assert.equal(cinemaPage("https://w140.zona.plus/movies/1").site.id, "zona");
+  assert.equal(cinemaPage("https://lordfilm.com.ua/").site.id, "lordfilm");
   for (const bad of [
     "https://filmlord.tv.example.org/movie/", "https://ru8.zona-tv.link:8080/a",
     "https://filmlord.tv@127.0.0.1/", "https://user@filmlord.tv/",
-    "https://ru9.zona-tv.link/", "http://filmlord.tv/", "file:///test", "нет адреса",
-  ]) assert.equal(cinemaPage(bad), null);
+    "https://lordfilm.evil.co.uk/", "https://zona.evil.org/",
+    "https://arizona.edu/", "https://ozon.ru/",
+    "https://lordfilm.localhost/", "https://xn--lordfilm-test.ru/",
+    "https://filmlord.tv./movie/",
+    "http://filmlord.tv/", "file:///test", "нет адреса",
+  ]) assert.equal(cinemaPage(bad), null, bad);
 });
 
 test("Комнате достаётся карточка без параметров, ссылок плеера и фрагмента", () => {
@@ -29,12 +40,23 @@ test("Комнате достаётся карточка без параметр
     const media = cinemaMedia(site, input.pathname, "  Название | фильма  ");
     assert.equal(media.startsWith("http"), false);
     assert.deepEqual(cinemaRoom(media), {
-      site, url: input.origin + "/movie/123", title: "Название фильма",
+      site, host: cinemaDefaultHost(site), url: input.origin + "/movie/123", title: "Название фильма",
     });
     const unsafe = cinemaMedia(site, "/a?private=123", "https://host.test/video?key=abc");
     assert.equal(cinemaRoom(unsafe).url, site.home);
     assert.equal(cinemaRoom(unsafe).title, "Видео");
   }
+  const lord = CINEMAS[0];
+  const mirrorMedia = cinemaMedia(lord, "/?ysclid=myaksw2rwk175506409", "Гарри Поттер", "harry-potteer-lordfilm.ru");
+  assert.equal(mirrorMedia, "[LordFilm] Гарри Поттер | harry-potteer-lordfilm.ru/");
+  assert.deepEqual(cinemaRoom(mirrorMedia), {
+    site: lord, host: "harry-potteer-lordfilm.ru", url: "https://harry-potteer-lordfilm.ru/", title: "Гарри Поттер",
+  });
+  const badHostMedia = cinemaMedia(lord, "/movie/1", "Фильм", "evil.example.org");
+  assert.equal(cinemaRoom(badHostMedia).url, lord.home);
+  const crossSite = cinemaRoom("[Zona] Фильм | harry-potteer-lordfilm.ru/movie/1");
+  assert.equal(crossSite, null);
+  assert.equal(cinemaRoom("[LordFilm] Фильм | lordfilm.evil.co.uk/movie/1"), null);
   for (const path of ["//other.test/", "/%2fother.test/", "/../", "/\\other.test", "/a?session=test", "/x#key"]) {
     assert.equal(cinemaRoom("[Zona] Ролик | " + path), null);
   }

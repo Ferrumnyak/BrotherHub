@@ -14,14 +14,45 @@ export type WebVideo = {
   position: number;
   paused: boolean;
 };
-export type Snapshot = { path: string; video: WebVideo | null };
+export type Snapshot = { host: string; path: string; video: WebVideo | null };
+
+const BLOCKED_TLDS = new Set([
+  "localhost", "local", "internal", "home", "lan", "arpa", "invalid", "test", "example",
+]);
+const SECOND_LEVEL_SUFFIXES = new Set(["co", "com", "net", "org", "pp"]);
+
+export function cinemaDefaultHost(site: Cinema): string {
+  return new URL(site.home).hostname;
+}
+
+export function cinemaHostSite(host: string): Cinema | null {
+  if (host.length < 4 || host.length > 253) return null;
+  const labels = host.split(".");
+  if (labels.length < 2 || labels.length > 5) return null;
+  for (const label of labels) {
+    if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label) || label.startsWith("xn--")) {
+      return null;
+    }
+  }
+  const tld = labels[labels.length - 1];
+  if (!/^[a-z]{2,24}$/.test(tld) || BLOCKED_TLDS.has(tld)) return null;
+  const sld = labels.length >= 3 && tld.length === 2 && SECOND_LEVEL_SUFFIXES.has(labels[labels.length - 2])
+    ? labels[labels.length - 3]
+    : labels[labels.length - 2];
+  if (sld.includes("lordfilm") || sld.includes("filmlord")) return CINEMAS[0];
+  if (sld.split("-").some((part) => /^zona(?:\d*|tv|film|films|kino|plus|hd)$/.test(part))) {
+    return CINEMAS[1];
+  }
+  return null;
+}
 
 /** Ссылки на кинотеатры открываем только в отдельном окне. */
 export function cinemaPage(raw: string): CinemaPage | null {
   try {
     const url = new URL(raw);
-    const site = CINEMAS.find((item) => new URL(item.home).origin === url.origin);
-    if (!site || url.protocol !== "https:" || url.username || url.password) return null;
+    if (url.protocol !== "https:" || url.port || url.username || url.password) return null;
+    const site = cinemaHostSite(url.hostname);
+    if (!site) return null;
     return { site, url: url.href };
   } catch {
     return null;
@@ -36,22 +67,43 @@ function publicPath(path: string) {
     && !path.includes("..");
 }
 
-export function cinemaMedia(site: Cinema, path: string, rawTitle: string) {
+export function cinemaMedia(site: Cinema, path: string, rawTitle: string, host?: string) {
   const cleaned = rawTitle.replace(/[\u0000-\u001f|\u202a-\u202e\u2066-\u2069]/g, " ")
     .replace(/\s+/g, " ").trim().slice(0, 100);
   const title = cleaned && !/https?:|[?&#=]/i.test(cleaned) ? cleaned : "Видео";
-  const page = publicPath(path) ? path : new URL(site.home).pathname;
-  return "[" + site.title + "] " + title + " | " + page;
+  const defaultHost = cinemaDefaultHost(site);
+  if (!host || host === defaultHost) {
+    const page = publicPath(path) ? path : new URL(site.home).pathname;
+    return "[" + site.title + "] " + title + " | " + page;
+  }
+  if (cinemaHostSite(host)?.id === site.id) {
+    const page = publicPath(path) ? path : "/";
+    return "[" + site.title + "] " + title + " | " + host + page;
+  }
+  return "[" + site.title + "] " + title + " | " + new URL(site.home).pathname;
 }
 
 export function cinemaRoom(media: string | null) {
-  const match = media?.match(/^\[(LordFilm|Zona)\] ([^|\r\n]{1,100}) \| (\/.*)$/);
-  if (!match || !publicPath(match[3])) return null;
+  const match = media?.match(/^\[(LordFilm|Zona)\] ([^|\r\n]{1,100}) \| ([^|\r\n]+)$/);
+  if (!match) return null;
   const site = CINEMAS.find((item) => item.title === match[1]);
   if (!site) return null;
-  const url = new URL(match[3], site.home);
-  if (url.pathname !== match[3] || url.origin !== new URL(site.home).origin) return null;
-  return { site, url: url.href, title: match[2] };
+  const location = match[3];
+  let host: string;
+  let path: string;
+  if (location.startsWith("/")) {
+    host = cinemaDefaultHost(site);
+    path = location;
+  } else {
+    const slash = location.indexOf("/");
+    if (slash <= 0) return null;
+    host = location.slice(0, slash);
+    path = location.slice(slash);
+  }
+  if (!publicPath(path) || cinemaHostSite(host)?.id !== site.id) return null;
+  const url = new URL(path, "https://" + host);
+  if (url.hostname !== host || url.pathname !== path || url.origin !== "https://" + host) return null;
+  return { site, host, url: url.href, title: match[2] };
 }
 
 export interface TimedState {
