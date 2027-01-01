@@ -203,10 +203,12 @@ impl Player {
         if let Some(ytdlp) = &ytdlp {
             // Ссылку сразу отдаём yt-dlp. Иначе mpv сначала пробует открыть
             // страницу сайта сам (SoundCloud), долго ждёт ответа и до yt-dlp
-            // дело не доходит. Прямые потоки «Ю» (sites.rs) — мимо yt-dlp.
+            // дело не доходит. Прямые потоки из sites.rs («Ю», CDN Lordfilm) —
+            // мимо yt-dlp: через yt-dlp в заголовки попадает User-Agent с
+            // запятой, и mpv обрезает его по запятой, а CDN отвечает 410.
             cmd.arg(format!(
                 "--script-opts=ytdl_hook-ytdl_path={ytdlp},ytdl_hook-try_ytdl_first=yes,\
-                 ytdl_hook-exclude=media%.u%-tv%.ru"
+                 ytdl_hook-exclude=media%.u%-tv%.ru|interkh%.com|127%.0%.0%.1|localhost"
             ));
         }
         // Сертификаты Mozilla + Windows, иначе часть сайтов не открывается
@@ -379,6 +381,8 @@ impl Player {
         self.apply_proxy();
         // Название из заранее подготовленной ссылки — не для этого файла.
         self.command(json!(["set_property", "force-media-title", ""]));
+        // Сбрасываем браузерный User-Agent, если до этого смотрели прямой поток.
+        self.command(json!(["set_property", "user-agent", ""]));
         self.command(json!(["loadfile", path_or_url, "replace"]));
     }
 
@@ -390,9 +394,11 @@ impl Player {
             "force-media-title",
             ready.title.clone().unwrap_or_default()
         ]));
-        if let Some(ua) = &ready.user_agent {
-            self.command(json!(["set_property", "user-agent", ua]));
-        }
+        self.command(json!([
+            "set_property",
+            "user-agent",
+            ready.user_agent.as_deref().unwrap_or("")
+        ]));
         self.command(json!(["loadfile", ready.open, "replace"]));
     }
 
@@ -403,6 +409,22 @@ impl Player {
             self.command(json!(["set_property", "start", format!("{at:.2}")]));
         }
         self.load(url);
+    }
+
+    /// Открыть прямой поток сайта (`sites.rs`): играем мимо yt-dlp и ставим
+    /// браузерный User-Agent, которого требует CDN (иначе сегменты дают 410).
+    pub fn load_site(&self, url: &str, at: Option<f64>) {
+        self.apply_proxy();
+        self.command(json!(["set_property", "force-media-title", ""]));
+        self.command(json!([
+            "set_property",
+            "user-agent",
+            crate::sites::stream_user_agent(url).unwrap_or("")
+        ]));
+        if let Some(at) = at {
+            self.command(json!(["set_property", "start", format!("{at:.2}")]));
+        }
+        self.command(json!(["loadfile", url, "replace"]));
     }
 
     /// Закрыть видео: окно плеера остаётся, но пустое.

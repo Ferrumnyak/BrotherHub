@@ -36,7 +36,7 @@ import {
   type VoiceAccess,
 } from "./protocol";
 import { pageTitle, SITES, siteOf, videoLink, type Site } from "./browse";
-import { CINEMAS, cinemaDefaultHost, cinemaPage, cinemaRoom, type CinemaPage } from "./cinema";
+import { CINEMAS, cinemaDefaultHost, cinemaPage, cinemaRoom, isDirectSiteUrl, type CinemaPage } from "./cinema";
 import { CinemaBar } from "./CinemaBar";
 import { EMOJI_GROUPS, recentEmoji, rememberEmoji } from "./emoji";
 import { savedTheme, setTheme, THEMES, type ThemeId } from "./theme";
@@ -138,6 +138,60 @@ interface OverlayState {
   quality: string;
   qualityEnabled: boolean;
   canShareSubtitles: boolean;
+  lordfilm: LordfilmCatalog | null;
+  canPickLordfilm: boolean;
+  media: string | null;
+}
+
+interface LordfilmEpisode {
+  episode: string;
+  title: string | null;
+}
+
+interface LordfilmSeason {
+  season: number;
+  episodes: LordfilmEpisode[];
+}
+
+interface LordfilmPart {
+  id: string;
+  name: string;
+  seasons: LordfilmSeason[];
+}
+
+interface LordfilmCatalog {
+  parts: LordfilmPart[];
+  part: string | null;
+  season: number | null;
+  episode: string | null;
+  title: string | null;
+}
+
+function isUtvMedia(media: string): boolean {
+  try {
+    const host = new URL(media).hostname.toLowerCase();
+    return host === "u-tv.ru" || host.endsWith(".u-tv.ru");
+  } catch {
+    return false;
+  }
+}
+
+function lordfilmMediaUrl(
+  media: string,
+  part: string,
+  season: number | null,
+  episode: string | null,
+): string {
+  const url = new URL(media);
+  url.searchParams.set("bh_part", part);
+  if (season != null && episode) {
+    url.searchParams.set("bh_season", String(season));
+    url.searchParams.set("bh_episode", episode);
+  } else {
+    url.searchParams.delete("bh_season");
+    url.searchParams.delete("bh_episode");
+  }
+  return url.toString();
 }
 
 function hostNameOf(members: Member[], host: MemberId | null): string | undefined {
@@ -628,6 +682,7 @@ export default function App() {
   const [host, setHost] = useState<MemberId | null>(null);
   const [members, setMembers] = useState<Member[]>([]);
   const [playback, setPlayback] = useState<PlaybackState | null>(null);
+  const [lordfilmCatalog, setLordfilmCatalog] = useState<LordfilmCatalog | null>(null);
   const [player, setPlayer] = useState<PlayerStatus>({ running: false, loaded: null });
   // Плеер запустился — возвращаем громкость, которая была в прошлый раз.
   useEffect(() => {
@@ -1357,7 +1412,7 @@ export default function App() {
     e.preventDefault();
     const link = url.trim();
     if (!link) return;
-    const page = cinemaPage(link);
+    const page = isDirectSiteUrl(link) ? null : cinemaPage(link);
     if (page && !IS_ANDROID) {
       setUrl("");
       setBrowsing(page);
@@ -2758,9 +2813,11 @@ export default function App() {
   // открылось — из ссылки.
   const nowMedia = playback?.media ?? null;
   const nowTitle = nowMedia
-    ? info?.title && player.loaded === nowMedia
-      ? info.title
-      : mediaTitle(nowMedia)
+    ? lordfilmCatalog?.title
+      ? lordfilmCatalog.title
+      : info?.title && player.loaded === nowMedia
+        ? info.title
+        : mediaTitle(nowMedia)
     : "Ничего не выбрано";
 
   const overlayState: OverlayState = {
@@ -2773,6 +2830,9 @@ export default function App() {
     quality,
     qualityEnabled: playback?.media != null && isUrl(playback.media),
     canShareSubtitles: isHost && (playback?.media ?? null) !== null,
+    lordfilm: lordfilmCatalog,
+    canPickLordfilm: isHost && !!lordfilmCatalog,
+    media: playback?.media ?? null,
   };
   const overlayJson = JSON.stringify(overlayState);
   const overlayJsonRef = useRef(overlayJson);
@@ -2796,11 +2856,34 @@ export default function App() {
       save("quality", e.payload);
     }).then(keep);
     listen<string>("overlay-error", (e) => setError(e.payload)).then(keep);
+    listen<string>("overlay-lordfilm", (e) => {
+      if (!isHostRef.current) return;
+      run(() => invoke("open_url", { url: e.payload }));
+    }).then(keep);
     return () => {
       active = false;
       unlisteners.forEach((u) => u());
     };
   }, []);
+
+  useEffect(() => {
+    const media = playback?.media ?? null;
+    if (!media || !isUrl(media) || isUtvMedia(media)) {
+      setLordfilmCatalog(null);
+      return;
+    }
+    let cancelled = false;
+    invoke<LordfilmCatalog>("lordfilm_catalog", { url: media })
+      .then((catalog) => {
+        if (!cancelled) setLordfilmCatalog(catalog);
+      })
+      .catch(() => {
+        if (!cancelled) setLordfilmCatalog(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [playback?.media]);
 
   const cinemaOpen = !!joinedRoom && (cinema || !!playback?.media || !!browsing || sideTab !== "chat" || isTv());
   const setup = usePlayerSetup(cinemaOpen);
@@ -3010,7 +3093,7 @@ export default function App() {
   const hostName = members.find((m) => m.id === host)?.name;
   const webRoom = cinemaRoom(media);
   const cinemaViewers = webCinema ? members.filter((member) => member.online && member.id !== host) : [];
-  const typedCinema = !IS_ANDROID && url && cinemaPage(url.trim());
+  const typedCinema = !IS_ANDROID && url && !isDirectSiteUrl(url.trim()) && cinemaPage(url.trim());
   const needsFile = !webRoom && !isHost && media !== null && !isUrl(media) && player.loaded !== media;
   const needsReopen = !isHost && media !== null && player.loaded === media && !player.running;
 
@@ -3594,6 +3677,12 @@ export default function App() {
           }
           onReact={(emoji) => run(() => send({ type: "react", emoji }))}
           canShareSubtitles={isHost && media !== null}
+          lordfilm={lordfilmCatalog}
+          canPickLordfilm={isHost && !!lordfilmCatalog}
+          onLordfilm={(part, season, episode) => {
+            if (!media) return;
+            run(() => invoke("open_url", { url: lordfilmMediaUrl(media, part, season, episode) }));
+          }}
         />
         )}
         {centerDock && dock}
@@ -5040,7 +5129,90 @@ export function ControlsOverlay() {
         }
         onReact={(emoji) => send({ type: "react", emoji }).catch(() => {})}
         canShareSubtitles={state.canShareSubtitles}
+        lordfilm={state.lordfilm}
+        canPickLordfilm={state.canPickLordfilm}
+        onLordfilm={(part, season, episode) => {
+          if (!state.media) return;
+          emit("overlay-lordfilm", lordfilmMediaUrl(state.media, part, season, episode)).catch(() => {});
+        }}
       />
+    </div>
+  );
+}
+
+function LordfilmPicks({
+  catalog,
+  canPick,
+  onPick,
+}: {
+  catalog: LordfilmCatalog;
+  canPick: boolean;
+  onPick: (part: string, season: number | null, episode: string | null) => void;
+}) {
+  const part = catalog.parts.find((item) => item.id === catalog.part) ?? catalog.parts[0];
+  if (!part) return null;
+  const seasons = part.seasons;
+  const season = seasons.find((item) => item.season === catalog.season) ?? seasons[0];
+  const showParts = catalog.parts.length > 1;
+  const showSeries = seasons.length > 0;
+  if (!showParts && !showSeries) return null;
+
+  const firstEpisode = (next: LordfilmSeason | undefined) =>
+    next?.episodes.find((item) => item.episode !== "0")?.episode ?? next?.episodes[0]?.episode ?? null;
+
+  return (
+    <div className="lordfilm-bar" role="group" aria-label="Выбор части, сезона и серии">
+      {showParts && (
+        <label className="track-select lordfilm-pick" title={canPick ? "Часть выбирает ведущий" : "Часть выбирает ведущий комнаты"}>
+          <span>Часть</span>
+          <select
+            value={part.id}
+            disabled={!canPick}
+            onChange={(e) => onPick(e.target.value, null, null)}
+          >
+            {catalog.parts.map((item) => (
+              <option key={item.id} value={item.id}>
+                {item.name}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      {showSeries && season && (
+        <>
+          <label className="track-select lordfilm-pick" title={canPick ? "Сезон выбирает ведущий" : "Сезон выбирает ведущий комнаты"}>
+            <span>Сезон</span>
+            <select
+              value={season.season}
+              disabled={!canPick}
+              onChange={(e) => {
+                const next = seasons.find((item) => item.season === Number(e.target.value));
+                onPick(part.id, next?.season ?? null, firstEpisode(next));
+              }}
+            >
+              {seasons.map((item) => (
+                <option key={item.season} value={item.season}>
+                  {item.season}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="track-select lordfilm-pick" title={canPick ? "Серию выбирает ведущий" : "Серию выбирает ведущий комнаты"}>
+            <span>Серия</span>
+            <select
+              value={catalog.episode ?? season.episodes[0]?.episode ?? ""}
+              disabled={!canPick}
+              onChange={(e) => onPick(part.id, season.season, e.target.value)}
+            >
+              {season.episodes.map((item) => (
+                <option key={item.episode} value={item.episode}>
+                  {item.episode}
+                </option>
+              ))}
+            </select>
+          </label>
+        </>
+      )}
     </div>
   );
 }
@@ -5078,6 +5250,9 @@ function PlayerControls({
   onClose,
   onReact,
   canShareSubtitles = false,
+  lordfilm = null,
+  canPickLordfilm = false,
+  onLordfilm,
 }: {
   onHover: (over: boolean) => void;
   info: PlaybackInfo | null;
@@ -5104,6 +5279,10 @@ function PlayerControls({
   onReact?: (emoji: string) => void;
   /** Можно раздать субтитры всем (у того, кто держит пульт). */
   canShareSubtitles?: boolean;
+  lordfilm?: LordfilmCatalog | null;
+  /** Ведущий может сменить часть, сезон и серию. */
+  canPickLordfilm?: boolean;
+  onLordfilm?: (part: string, season: number | null, episode: string | null) => void;
 }) {
   const duration = info?.duration ?? 0;
   const position = scrub ?? info?.position ?? 0;
@@ -5377,6 +5556,13 @@ function PlayerControls({
           <Icon name={fullscreen ? "exit-fullscreen" : "fullscreen"} size={20} />
         </button>
       </div>
+      {!mini && lordfilm && onLordfilm && (
+        <LordfilmPicks
+          catalog={lordfilm}
+          canPick={!!canPickLordfilm}
+          onPick={onLordfilm}
+        />
+      )}
     </div>
   );
 }

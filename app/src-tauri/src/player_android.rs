@@ -257,6 +257,12 @@ impl Player {
         self.load(url);
     }
 
+    /// Прямой поток сайта (`sites.rs`). Заголовки и дорожки подберёт yt-dlp
+    /// и ExoPlayer — на телефоне User-Agent не обрезается по запятой.
+    pub fn load_site(&self, url: &str, at: Option<f64>) {
+        self.load_at(url, at);
+    }
+
     pub fn stop(&self) {
         self.command(json!(["stop"]));
     }

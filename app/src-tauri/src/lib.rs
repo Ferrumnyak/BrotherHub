@@ -9,6 +9,7 @@ mod dpi;
 #[cfg(target_os = "macos")]
 mod libmpv;
 mod logs;
+mod lordfilm_cdn;
 mod net;
 #[cfg_attr(target_os = "android", path = "player_android.rs")]
 mod player;
@@ -153,6 +154,7 @@ pub fn run() {
         reactions::reactions_place,
         titles::media_title,
         playlist::playlist_entries,
+        sites::lordfilm_catalog,
         tray::tray_close_to_tray,
         tray::tray_hide
     ]);
@@ -186,6 +188,7 @@ pub fn run() {
         prefetch::prefetch_media,
         titles::media_title,
         playlist::playlist_entries,
+        sites::lordfilm_catalog,
         mobile::deep_link_take,
         mobile::update_check,
         mobile::update_install,

@@ -70,6 +70,25 @@ export function cinemaPage(raw: string): CinemaPage | null {
   }
 }
 
+/** Ссылки LordFilm и Zona разбирает `sites.rs` напрямую в mpv, без окна сайта. */
+export function isDirectSiteUrl(raw: string): boolean {
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== "https:" && url.protocol !== "http:") return false;
+    const host = url.hostname.toLowerCase();
+    return isNamedMirror(host, "lordfilm.ru")
+      || isNamedMirror(host, "lordserials.ru")
+      || isNamedMirror(host, "lordserial.ru")
+      || cinemaHostSite(host)?.id === "zona";
+  } catch {
+    return false;
+  }
+}
+
+function isNamedMirror(host: string, domain: string): boolean {
+  return host === domain || host.endsWith(`.${domain}`) || host.endsWith(`-${domain}`);
+}
+
 // В протоколе комнаты это название, как для локального файла. Старые клиенты
 // не передадут страницу в mpv. Участник открывает её только по своей кнопке.
 function publicPath(path: string) {

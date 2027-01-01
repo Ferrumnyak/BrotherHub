@@ -56,7 +56,7 @@ pub fn take(url: &str, quality: Option<u32>) -> Option<Ready> {
 pub async fn prefetch_media(session: State<'_, SharedSession>, url: String) -> Result<(), String> {
     let url = url.trim().to_string();
     // На телефоне yt-dlp внутри Kotlin-части, заранее готовить нечем.
-    if cfg!(mobile) || !is_url(&url) || crate::sites::handles(&url) {
+    if cfg!(mobile) || !is_url(&url) || crate::sites::handles(&url) || crate::sites::page_handles(&url).await {
         return Ok(());
     }
     let quality = session.lock().await.quality();

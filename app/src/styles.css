@@ -1039,6 +1039,30 @@ button.play:disabled {
   background: var(--raised);
 }
 
+.lordfilm-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  min-width: 0;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.track-select.lordfilm-pick {
+  max-width: 100%;
+}
+
+.track-select.lordfilm-pick select {
+  max-width: min(360px, 100%);
+  padding: 4px 8px;
+  background: var(--raised);
+}
+
+.track-select.lordfilm-pick select:hover:not(:disabled) {
+  background: var(--raised-2);
+}
+
 .volume {
   display: inline-flex;
   align-items: center;
@@ -2036,6 +2060,10 @@ button.dock:hover:not(:disabled) {
   /* Дорожки и качество — в обычном окне побольше; тут оставляем главное. */
   .stage .track-select {
     display: none;
+  }
+
+  .stage .track-select.lordfilm-pick {
+    display: inline-flex;
   }
 }
 

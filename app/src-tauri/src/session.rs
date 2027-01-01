@@ -193,6 +193,8 @@ pub struct Session {
     /// Текущее видео открыто по заранее разобранной ссылке (prefetch.rs):
     /// смена качества тогда открывает ссылку заново, через yt-dlp.
     direct: bool,
+    /// Ссылка разобрана через `sites`, в том числе зеркало с незнакомым доменом.
+    site: bool,
 }
 
 impl Session {
@@ -219,6 +221,7 @@ impl Session {
             overlay: VecDeque::new(),
             subtitles: None,
             direct: false,
+            site: false,
         }));
 
         // События от mpv.
@@ -707,16 +710,18 @@ impl Session {
             return;
         };
         // Сайты из `sites`: качество выбираем сами — берём другой поток.
-        if let Some(media) = self.loaded.clone().filter(|m| crate::sites::handles(m)) {
-            let position = player.time_pos().await;
-            match crate::sites::resolve(&media, quality).await {
-                Ok(stream) => {
-                    player.load_at(&stream, position);
-                    self.reloading = true;
-                }
-                Err(e) => {
-                    crate::logs::error(format!("не удалось сменить качество: {e}"));
-                    let _ = self.app.emit("player-error", e);
+        if self.site {
+            if let Some(media) = self.loaded.clone() {
+                let position = player.time_pos().await;
+                match crate::sites::resolve(&media, quality).await {
+                    Ok(stream) => {
+                        player.load_site(&stream, position);
+                        self.reloading = true;
+                    }
+                    Err(e) => {
+                        crate::logs::error(format!("не удалось сменить качество: {e}"));
+                        let _ = self.app.emit("player-error", e);
+                    }
                 }
             }
             return;
@@ -821,6 +826,7 @@ impl Session {
         crate::logs::info(format!("открываю ссылку: {url}"));
         let _ = self.app.emit("player-cover", None::<Cover>);
         self.direct = false;
+        self.site = false;
         // Заранее подготовленное (следующее в очереди) открывается сразу.
         if let Some(ready) = crate::prefetch::take(url, self.quality) {
             if let Some(player) = &self.player {
@@ -830,7 +836,9 @@ impl Session {
                 return Ok(());
             }
         }
-        let target = if crate::sites::handles(url) {
+        let is_site = crate::sites::handles(url) || crate::sites::page_handles(url).await;
+        self.site = is_site;
+        let target = if is_site {
             crate::sites::resolve(url, self.quality)
                 .await
                 .inspect_err(|e| crate::logs::error(format!("не удалось разобрать ссылку: {e}")))?
@@ -838,7 +846,11 @@ impl Session {
             url.to_string()
         };
         if let Some(player) = &self.player {
-            player.load(&target);
+            if is_site {
+                player.load_site(&target, None);
+            } else {
+                player.load(&target);
+            }
         }
         Ok(())
     }

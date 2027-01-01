@@ -12,7 +12,7 @@ const { outputText } = ts.transpileModule(source, {
 });
 const cinema = {};
 new Function("exports", outputText)(cinema);
-const { CINEMAS, cinemaDefaultHost, cinemaPage, cinemaRoom, cinemaMedia, shouldSync, positionAt } = cinema;
+const { CINEMAS, cinemaDefaultHost, cinemaPage, cinemaRoom, cinemaMedia, isDirectSiteUrl, shouldSync, positionAt } = cinema;
 
 test("Открываются основные адреса LordFilm и Zona, а также их зеркала", () => {
   for (const site of CINEMAS) assert.equal(cinemaPage(site.home).site, site);
@@ -32,6 +32,21 @@ test("Открываются основные адреса LordFilm и Zona, а 
     "https://filmlord.tv./movie/",
     "http://filmlord.tv/", "file:///test", "нет адреса",
   ]) assert.equal(cinemaPage(bad), null, bad);
+});
+
+test("Прямые ссылки LordFilm не перехватываются в веб-кинотеатр", () => {
+  assert.equal(isDirectSiteUrl("https://harry-potteer-lordfilm.ru/?ysclid=myaksw2rwk175506409"), true);
+  assert.equal(isDirectSiteUrl("https://lordfilm.ru/film/123.html"), true);
+  assert.equal(isDirectSiteUrl("https://sub.lordfilm.ru/1"), true);
+  assert.equal(isDirectSiteUrl("https://rik-and-morti-lordserials.ru/?ysclid=mydlsawowj9817035"), true);
+  assert.equal(isDirectSiteUrl("https://lordserials.ru/"), true);
+  assert.equal(isDirectSiteUrl("https://filmlord.tv/movie/"), false);
+  assert.equal(isDirectSiteUrl("https://zona.movie/series/harry-potter-56732/"), true);
+  assert.equal(isDirectSiteUrl("https://ru8.zona-tv.link/"), true);
+  assert.equal(isDirectSiteUrl("https://w140.zona.plus/movies/1"), true);
+  assert.equal(isDirectSiteUrl("https://notlordfilm.ru/film/123"), false);
+  assert.equal(isDirectSiteUrl("https://notlordserials.ru/film/123"), false);
+  assert.equal(isDirectSiteUrl("https://arizona.edu/"), false);
 });
 
 test("Комнате достаётся карточка без параметров, ссылок плеера и фрагмента", () => {
