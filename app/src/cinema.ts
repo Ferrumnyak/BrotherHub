@@ -36,7 +36,7 @@ export function cinemaDefaultHost(site: Cinema): string {
   return new URL(site.home).hostname;
 }
 
-export function cinemaHostSite(host: string): Cinema | null {
+function siteLabel(host: string): string | null {
   if (host.length < 4 || host.length > 253) return null;
   const labels = host.split(".");
   if (labels.length < 2 || labels.length > 5) return null;
@@ -47,9 +47,14 @@ export function cinemaHostSite(host: string): Cinema | null {
   }
   const tld = labels[labels.length - 1];
   if (!/^[a-z]{2,24}$/.test(tld) || BLOCKED_TLDS.has(tld)) return null;
-  const sld = labels.length >= 3 && tld.length === 2 && SECOND_LEVEL_SUFFIXES.has(labels[labels.length - 2])
+  return labels.length >= 3 && tld.length === 2 && SECOND_LEVEL_SUFFIXES.has(labels[labels.length - 2])
     ? labels[labels.length - 3]
     : labels[labels.length - 2];
+}
+
+export function cinemaHostSite(host: string): Cinema | null {
+  const sld = siteLabel(host);
+  if (!sld) return null;
   if (sld.includes("lordfilm") || sld.includes("filmlord")) return CINEMAS[0];
   if (sld.split("-").some((part) => /^zona(?:\d*|tv|film|films|kino|plus|hd)$/.test(part))) {
     return CINEMAS[1];
@@ -70,23 +75,49 @@ export function cinemaPage(raw: string): CinemaPage | null {
   }
 }
 
+function isKnownPlayerUrl(url: URL): boolean {
+  const host = url.hostname.toLowerCase();
+  const path = url.pathname.toLowerCase();
+  if (path.startsWith("/embed/") && host.startsWith("api.") && host.split(".").length === 3) return true;
+  if (path.endsWith("/iframe") && (path.includes("/serial/") || path.includes("/movie/") || path.includes("/video/"))) {
+    return true;
+  }
+  if (url.searchParams.has("token_movie") || host.includes("alloha") || host.endsWith("stravers.live")) return true;
+  if ((host.includes("kodik") || host.includes("kodikplayer"))
+    && (path.includes("/serial/") || path.includes("/seria/") || path.includes("/video/")
+      || path.includes("/film/") || path.includes("find-player") || path.includes("/uv/"))) {
+    return true;
+  }
+  if (host.includes("vibix") || host.includes("videoframe") || path.includes("/embed-kp/") || path.includes("/embed-imdb/")) {
+    return true;
+  }
+  if (path.includes("/balancer-api/iframe") && url.searchParams.has("movie_id") && url.searchParams.has("token")) {
+    return true;
+  }
+  if (host.endsWith(".obrut.show") && path.includes("/embed/") && path.includes("/content/")) {
+    return true;
+  }
+  return host.includes("lumex") || host.includes("videoseed");
+}
+
+function isLordfilmFamilyHost(host: string): boolean {
+  if (host === "filmlord.tv" || host.endsWith(".filmlord.tv")) return false;
+  const sld = siteLabel(host);
+  return !!sld && (sld.includes("lordfilm") || sld.includes("lordserial") || sld.includes("filmlord"));
+}
+
 /** Ссылки LordFilm и Zona разбирает `sites.rs` напрямую в mpv, без окна сайта. */
 export function isDirectSiteUrl(raw: string): boolean {
   try {
     const url = new URL(raw);
     if (url.protocol !== "https:" && url.protocol !== "http:") return false;
     const host = url.hostname.toLowerCase();
-    return isNamedMirror(host, "lordfilm.ru")
-      || isNamedMirror(host, "lordserials.ru")
-      || isNamedMirror(host, "lordserial.ru")
-      || cinemaHostSite(host)?.id === "zona";
+    return isLordfilmFamilyHost(host)
+      || cinemaHostSite(host)?.id === "zona"
+      || isKnownPlayerUrl(url);
   } catch {
     return false;
   }
-}
-
-function isNamedMirror(host: string, domain: string): boolean {
-  return host === domain || host.endsWith(`.${domain}`) || host.endsWith(`-${domain}`);
 }
 
 // В протоколе комнаты это название, как для локального файла. Старые клиенты

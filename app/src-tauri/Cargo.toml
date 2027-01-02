@@ -43,12 +43,12 @@ tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
 tokio-tungstenite = { version = "0.26", features = ["native-tls"] }
 # Загрузка страниц сайтов, которые yt-dlp не знает (см. sites.rs), и
 # скачивание плеера при первом запуске (tools.rs).
-reqwest = { version = "0.12", default-features = false, features = ["native-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["native-tls", "cookies"] }
 
 # Телефон: OpenSSL под Android собирать долго и сложно — берём rustls.
 [target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "cookies"] }
 # Шифрование на ring: его проще всего собрать под Android (без cmake).
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 

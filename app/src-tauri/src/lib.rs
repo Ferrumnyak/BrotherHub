@@ -9,10 +9,15 @@ mod dpi;
 #[cfg(target_os = "macos")]
 mod libmpv;
 mod logs;
+mod alloha_cdn;
+mod captcha;
 mod lordfilm_cdn;
+#[cfg(desktop)]
+mod turbo_confirm;
 mod net;
 #[cfg_attr(target_os = "android", path = "player_android.rs")]
 mod player;
+mod players;
 mod playlist;
 mod prefetch;
 mod session;
@@ -91,6 +96,7 @@ pub fn run() {
                 logs::init(&app.package_info().version.to_string());
                 dpi::start_saved();
             }
+            captcha::set_app(app.handle().clone());
             let session = session::Session::start(app.handle().clone());
             app.manage(session);
             Ok(())

@@ -195,6 +195,9 @@ pub struct Session {
     direct: bool,
     /// Ссылка разобрана через `sites`, в том числе зеркало с незнакомым доменом.
     site: bool,
+    /// Номер текущего открытия. Пока ждём капчу, замок сессии свободен,
+    /// и более новое открытие отменяет старое.
+    load_seq: u64,
 }
 
 impl Session {
@@ -222,13 +225,17 @@ impl Session {
             subtitles: None,
             direct: false,
             site: false,
+            load_seq: 0,
         }));
 
         // События от mpv.
         let s = session.clone();
         tauri::async_runtime::spawn(async move {
             while let Some((id, ev)) = events_rx.recv().await {
-                s.lock().await.on_player_event(id, ev).await;
+                let retry = s.lock().await.on_player_event(id, ev).await;
+                if let Some(url) = retry {
+                    let _ = load_media_unlocked(&s, &url).await;
+                }
             }
         });
 
@@ -330,7 +337,8 @@ impl Session {
 
     // ---------- Сообщения от сервера ----------
 
-    pub async fn on_server_msg(&mut self, msg: &ServerMsg) {
+    /// `true` — после сообщения нужно открыть видео комнаты без замка сессии.
+    pub async fn on_server_msg(&mut self, msg: &ServerMsg) -> bool {
         match msg {
             ServerMsg::Welcome {
                 you,
@@ -342,11 +350,8 @@ impl Session {
                 self.me = Some(*you);
                 self.host = Some(*host);
                 self.subtitles = subtitles.clone();
-                self.set_room(playback.clone()).await;
-                // Видео уже было открыто (вернулись после обрыва) — субтитры сразу.
-                if self.loaded.is_some() && self.loaded == self.room_media() {
-                    self.apply_subtitles();
-                }
+                self.set_room_state(playback.clone());
+                true
             }
             ServerMsg::Subtitles { subtitles } => {
                 self.subtitles = subtitles.clone();
@@ -357,6 +362,7 @@ impl Session {
                 } else if self.loaded.is_some() && self.loaded == self.room_media() {
                     self.apply_subtitles();
                 }
+                false
             }
             ServerMsg::HostChanged { host } => {
                 self.host = Some(*host);
@@ -364,6 +370,7 @@ impl Session {
                 if self.is_host() {
                     self.reset_speed();
                 }
+                false
             }
             ServerMsg::Playback { playback, .. } => {
                 // Новое видео — субтитры прошлого больше не нужны (сервер их тоже сбросил).
@@ -373,25 +380,30 @@ impl Session {
                 // Глава сам источник истины: свои же сообщения, вернувшиеся
                 // от сервера, он игнорирует (они уже чуть устарели).
                 if self.is_host() && self.room_media() == playback.media {
-                    return;
+                    return false;
                 }
-                self.set_room(playback.clone()).await;
+                self.set_room_state(playback.clone());
+                true
             }
-            ServerMsg::Kicked { .. } => self.disconnected(),
-            ServerMsg::Chat { name, text, .. } => self.push_overlay(name, text),
-            _ => {}
+            ServerMsg::Kicked { .. } => {
+                self.disconnected();
+                false
+            }
+            ServerMsg::Chat { name, text, .. } => {
+                self.push_overlay(name, text);
+                false
+            }
+            _ => false,
         }
     }
 
-    async fn set_room(&mut self, state: PlaybackState) {
+    fn set_room_state(&mut self, state: PlaybackState) {
         self.room = Some(RoomPlayback::new(state));
-        self.follow_media().await;
-        self.apply().await;
     }
 
     /// Комната смотрит что-то другое — ссылку открываем сами,
     /// а локальный файл каждый выбирает у себя (интерфейс покажет подсказку).
-    async fn follow_media(&mut self) {
+    async fn follow_media(&mut self) -> Option<String> {
         let Some(media) = self.room_media() else {
             // Ведущий закрыл видео — закрываем и у себя.
             if self.loaded.take().is_some() {
@@ -401,10 +413,10 @@ impl Session {
                 crate::logs::info("видео закрыто");
                 self.emit_status();
             }
-            return;
+            return None;
         };
         if self.loaded.as_deref() == Some(media.as_str()) {
-            return;
+            return None;
         }
         if let Some(player) = &self.player {
             player.set_pause(true);
@@ -414,21 +426,19 @@ impl Session {
             // После установки интерфейс попросит подхватить текущее видео.
             #[cfg(desktop)]
             if !crate::player::mpv_available() || !crate::player::ytdlp_available() {
-                return;
+                return None;
             }
-            let opened = match self.ensure_player().await {
-                Ok(()) => self.load_media(&media).await,
-                Err(e) => Err(e),
-            };
-            if let Err(e) = opened {
+            if let Err(e) = self.ensure_player().await {
                 crate::logs::error(format!("не открылось видео комнаты: {e}"));
                 let _ = self.app.emit("player-error", e);
+                self.loaded = Some(media);
+                self.emit_status();
+                return None;
             }
-            // Даже если не открылось, второй раз сами не пробуем —
-            // можно открыть ссылку заново вручную.
-            self.loaded = Some(media);
+            return Some(media);
         }
         self.emit_status();
+        None
     }
 
     /// Подстроить свой плеер под комнату (только для не-глав).
@@ -476,10 +486,11 @@ impl Session {
 
     // ---------- События плеера ----------
 
-    pub async fn on_player_event(&mut self, player_id: u64, ev: PlayerEvent) {
+    /// `Some(url)` — ссылку нужно открыть ещё раз уже без замка сессии.
+    pub async fn on_player_event(&mut self, player_id: u64, ev: PlayerEvent) -> Option<String> {
         // Событие от старого, уже закрытого окна mpv.
         if self.player.as_ref().map(|p| p.id) != Some(player_id) {
-            return;
+            return None;
         }
         match ev {
             PlayerEvent::Shutdown => {
@@ -515,12 +526,11 @@ impl Session {
                     if is_url(&url) && self.retried.as_deref() != Some(url.as_str()) {
                         self.retried = Some(url.clone());
                         crate::logs::info("пробую открыть ещё раз");
-                        if self.load_media(&url).await.is_ok() {
-                            return;
-                        }
+                        return Some(url);
                     }
                 }
                 self.load_failed_at = Some(Instant::now());
+                return None;
             }
             PlayerEvent::Key(key) => {
                 let _ = self.app.emit("player-key", key);
@@ -559,6 +569,7 @@ impl Session {
                 }
             }
         }
+        None
     }
 
     async fn host_paused(&mut self, paused: bool) {
@@ -701,30 +712,22 @@ impl Session {
 
     /// Выбрать качество ссылок. Если сейчас открыта ссылка — перезапустить
     /// её в новом качестве с того же места.
-    pub async fn set_quality(&mut self, quality: Option<u32>) {
+    /// Для сайта вернёт ссылку и место, откуда продолжить уже без замка.
+    pub async fn set_quality(&mut self, quality: Option<u32>) -> Option<(String, Option<f64>)> {
         if self.quality == quality {
-            return;
+            return None;
         }
         self.quality = quality;
         let Some(player) = &self.player else {
-            return;
+            return None;
         };
         // Сайты из `sites`: качество выбираем сами — берём другой поток.
         if self.site {
             if let Some(media) = self.loaded.clone() {
                 let position = player.time_pos().await;
-                match crate::sites::resolve(&media, quality).await {
-                    Ok(stream) => {
-                        player.load_site(&stream, position);
-                        self.reloading = true;
-                    }
-                    Err(e) => {
-                        crate::logs::error(format!("не удалось сменить качество: {e}"));
-                        let _ = self.app.emit("player-error", e);
-                    }
-                }
+                return Some((media, position));
             }
-            return;
+            return None;
         }
         if !self.loaded.as_deref().is_some_and(is_url) {
             // Новое качество подхватится при следующей ссылке.
@@ -733,7 +736,7 @@ impl Session {
                 "ytdl-format",
                 crate::player::ytdl_format(quality)
             ]));
-            return;
+            return None;
         }
         let position = player.time_pos().await;
         if self.direct {
@@ -751,6 +754,7 @@ impl Session {
             player.reload_with_quality(quality, position);
         }
         self.reloading = true;
+        None
     }
 
     /// Отправить интерфейсу список дорожек.
@@ -822,37 +826,34 @@ impl Session {
         self.quality
     }
 
-    async fn load_media(&mut self, url: &str) -> Result<(), String> {
-        crate::logs::info(format!("открываю ссылку: {url}"));
+    fn begin_load(&mut self) -> u64 {
+        self.load_seq += 1;
         let _ = self.app.emit("player-cover", None::<Cover>);
         self.direct = false;
         self.site = false;
-        // Заранее подготовленное (следующее в очереди) открывается сразу.
-        if let Some(ready) = crate::prefetch::take(url, self.quality) {
+        self.load_seq
+    }
+
+    fn apply_loaded(&mut self, seq: u64, ready: Option<crate::prefetch::Ready>, site: bool, target: &str) {
+        if self.load_seq != seq {
+            return;
+        }
+        if let Some(ready) = ready {
             if let Some(player) = &self.player {
                 crate::logs::info("открываю заранее подготовленное");
                 player.load_ready(&ready);
                 self.direct = true;
-                return Ok(());
             }
+            return;
         }
-        let is_site = crate::sites::handles(url) || crate::sites::page_handles(url).await;
-        self.site = is_site;
-        let target = if is_site {
-            crate::sites::resolve(url, self.quality)
-                .await
-                .inspect_err(|e| crate::logs::error(format!("не удалось разобрать ссылку: {e}")))?
-        } else {
-            url.to_string()
-        };
+        self.site = site;
         if let Some(player) = &self.player {
-            if is_site {
-                player.load_site(&target, None);
+            if site {
+                player.load_site(target, None);
             } else {
-                player.load(&target);
+                player.load(target);
             }
         }
-        Ok(())
     }
 
     /// Подключить раздачу ведущего к открытому видео.
@@ -988,10 +989,6 @@ impl Session {
                 return Err("Выбирать, что смотрим, может только ведущий".into());
             }
             self.ensure_player().await?;
-            self.load_media(&url).await?;
-            self.loaded = Some(url);
-            self.last_seek = None;
-            self.emit_status();
             return Ok(());
         }
         if !is_url(&url) {
@@ -1001,8 +998,16 @@ impl Session {
         if let Some(player) = &self.player {
             player.set_pause(true);
         }
-        // Если ссылку не разобрать, комнате её не отправляем.
-        self.load_media(&url).await?;
+        Ok(())
+    }
+
+    fn finish_open_url(&mut self, url: String) {
+        if !self.is_host() {
+            self.loaded = Some(url);
+            self.last_seek = None;
+            self.emit_status();
+            return;
+        }
         self.send(ClientMsg::SetMedia { media: url.clone() });
         self.room = Some(RoomPlayback::new(PlaybackState {
             media: Some(url.clone()),
@@ -1011,8 +1016,63 @@ impl Session {
         }));
         self.loaded = Some(url);
         self.emit_status();
-        Ok(())
     }
+}
+
+/// Открыть ссылку в плеере. Ссылки с сайтов сначала превращаем в поток.
+/// Пока сайт просит капчу, замок сессии свободен.
+async fn load_media_unlocked(session: &SharedSession, url: &str) -> Result<u64, String> {
+    crate::logs::info(format!("открываю ссылку: {url}"));
+    let (seq, quality) = {
+        let mut s = session.lock().await;
+        (s.begin_load(), s.quality)
+    };
+    if let Some(ready) = crate::prefetch::take(url, quality) {
+        session.lock().await.apply_loaded(seq, Some(ready), false, url);
+        return Ok(seq);
+    }
+    let is_site = crate::sites::handles(url) || crate::sites::page_handles(url).await;
+    let target = if is_site {
+        crate::sites::resolve(url, quality)
+            .await
+            .inspect_err(|e| crate::logs::error(format!("не удалось разобрать ссылку: {e}")))?
+    } else {
+        url.to_string()
+    };
+    session
+        .lock()
+        .await
+        .apply_loaded(seq, None, is_site, &target);
+    Ok(seq)
+}
+
+pub async fn follow_room_media(session: &SharedSession) {
+    follow_media_unlocked(session).await;
+    let mut s = session.lock().await;
+    s.apply().await;
+    if s.loaded.is_some() && s.loaded == s.room_media() {
+        s.apply_subtitles();
+    }
+}
+
+async fn follow_media_unlocked(session: &SharedSession) {
+    let media = {
+        let mut s = session.lock().await;
+        s.follow_media().await
+    };
+    let Some(media) = media else {
+        return;
+    };
+    if let Err(e) = load_media_unlocked(session, &media).await {
+        crate::logs::error(format!("не открылось видео комнаты: {e}"));
+        let s = session.lock().await;
+        let _ = s.app.emit("player-error", e);
+    }
+    let mut s = session.lock().await;
+    // Даже если не открылось, второй раз сами не пробуем —
+    // можно открыть ссылку заново вручную.
+    s.loaded = Some(media);
+    s.emit_status();
 }
 
 /// Расхождение, после которого догоняем перемоткой, а не скоростью.
@@ -1076,9 +1136,8 @@ fn ass_escape(text: &str) -> String {
 #[cfg(desktop)]
 #[tauri::command]
 pub async fn player_ready(session: State<'_, SharedSession>) -> Result<(), String> {
-    let mut s = session.lock().await;
-    s.follow_media().await;
-    s.apply().await;
+    let shared = session.inner().clone();
+    follow_room_media(&shared).await;
     Ok(())
 }
 
@@ -1089,7 +1148,16 @@ pub async fn open_file(session: State<'_, SharedSession>, path: String) -> Resul
 
 #[tauri::command]
 pub async fn open_url(session: State<'_, SharedSession>, url: String) -> Result<(), String> {
-    session.lock().await.open_url(url).await
+    let shared = session.inner().clone();
+    let url = url.trim().to_string();
+    shared.lock().await.open_url(url.clone()).await?;
+    let seq = load_media_unlocked(&shared, &url).await?;
+    let mut s = shared.lock().await;
+    if s.load_seq != seq {
+        return Ok(());
+    }
+    s.finish_open_url(url);
+    Ok(())
 }
 
 #[tauri::command]
@@ -1202,7 +1270,24 @@ pub async fn set_quality(
     session: State<'_, SharedSession>,
     height: Option<u32>,
 ) -> Result<(), String> {
-    session.lock().await.set_quality(height).await;
+    let shared = session.inner().clone();
+    let Some((media, position)) = shared.lock().await.set_quality(height).await else {
+        return Ok(());
+    };
+    match crate::sites::resolve(&media, height).await {
+        Ok(stream) => {
+            let mut s = shared.lock().await;
+            if let Some(player) = &s.player {
+                player.load_site(&stream, position);
+                s.reloading = true;
+            }
+        }
+        Err(e) => {
+            crate::logs::error(format!("не удалось сменить качество: {e}"));
+            let s = shared.lock().await;
+            let _ = s.app.emit("player-error", e);
+        }
+    }
     Ok(())
 }
 

@@ -280,7 +280,10 @@ async fn run_connection(s: &mut Supervisor, ws: Ws, token: &mut Option<String>) 
                                     *token = Some(t.clone());
                                     *s.shared_token.lock().unwrap() = Some(t.clone());
                                 }
-                                s.session.lock().await.on_server_msg(&msg).await;
+                                let follow = s.session.lock().await.on_server_msg(&msg).await;
+                                if follow {
+                                    crate::session::follow_room_media(&s.session).await;
+                                }
                                 let _ = s.app.emit("server-message", msg);
                             }
                             Err(e) => crate::logs::warn(format!("непонятное сообщение от сервера: {e}")),

@@ -4,9 +4,10 @@
 //! играет сам, без yt-dlp. В комнату по-прежнему уходит ссылка на
 //! страницу — каждый участник разбирает её у себя.
 //!
-//! Поддерживаются телеканал «Ю» (u-tv.ru), Lordfilm (lordfilm.ru, зеркала
-//! вроде `harry-potteer-lordfilm.ru` и `rik-and-morti-lordserials.ru`)
-//! и Zona (`zona.movie` и зеркала).
+//! Поддерживаются телеканал «Ю» (u-tv.ru), Lordfilm (lordfilm.ru, lordfilm.md
+//! и зеркала, в имени которых есть `lordfilm`, `lordserial` или `filmlord`)
+//! и Zona (`zona.movie` и зеркала). На странице также узнаём HDVB, Alloha,
+//! Kodik, Vibix, Lumex и Videoseed: поток берём у того плеера, который его отдал.
 //!
 //! У «Ю» плеер EdgePlayer отдаёт обычный HLS без шифрования:
 //! - на странице серии есть
@@ -18,10 +19,11 @@
 //!   `[{"name": …, "players": [{"name": …, "url": …}, …]}]`. На странице
 //!   фильма первыми часто стоят обзоры с YouTube, а сам фильм ниже.
 //!   Берём плееры того же семейства: `api.embf.net`, `api.namy.ws`,
-//!   `api.datavex.ws` и другие `api.<имя>.ws` / `api.<имя>.net` с путём
-//!   `/embed/…`. Остальные плееры пропускаем;
-//! - на зеркалах вроде lordserials списка `data-player` нет: ссылка на
-//!   плеер стоит в iframe и в кнопках серий;
+//!   `api.datavex.ws` и другие `api.<имя>.<зона>` с путём `/embed/…`.
+//!   Ссылка может быть без `https:`, вида `//api.datavex.ws/embed/…`.
+//!   Остальные плееры пропускаем;
+//! - на зеркалах вроде lordserials и lordfilm.md списка `data-player` нет:
+//!   ссылка на плеер стоит в iframe и в кнопках серий;
 //! - такой плеер кладёт в HTML ссылку на `master.m3u8`.
 //!   У сериала в плейлисте первой может быть нулевая серия, а текущая
 //!   указана отдельно — берём HLS текущей серии. Перед запуском скрипт
@@ -48,13 +50,26 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
     AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
 
+fn http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .timeout(TIMEOUT)
+        .cookie_provider(crate::captcha::cookie_jar())
+        .build()
+        .map_err(|e| format!("Не удалось подготовить загрузку: {e}"))
+}
+
 /// Нужно ли разбирать ссылку здесь, а не отдавать её yt-dlp.
 pub fn handles(url: &str) -> bool {
     Url::parse(url.trim())
         .ok()
         .and_then(|u| {
-            u.host_str()
-                .map(|h| is_utv_host(h) || is_lordfilm_url(&u) || is_zona_host(h))
+            u.host_str().map(|h| {
+                is_utv_host(h)
+                    || is_lordfilm_url(&u)
+                    || is_zona_host(h)
+                    || crate::players::is_extra_player(&u)
+            })
         })
         .unwrap_or(false)
 }
@@ -67,17 +82,13 @@ pub async fn page_handles(url: &str) -> bool {
     if handles(url.as_str()) || !can_probe_page(&url) {
         return false;
     }
-    let Ok(client) = reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .timeout(TIMEOUT)
-        .build()
-    else {
+    let Ok(client) = http_client() else {
         return false;
     };
-    let Ok(page) = fetch(&client, &clean_page_url(&url)).await else {
+    let Ok(page) = fetch_page(&client, &clean_page_url(&url), None).await else {
         return false;
     };
-    page_has_stream_player(&page)
+    crate::captcha::looks_like_challenge(&page) || page_has_stream_player(&page)
 }
 
 /// Прямая ссылка на поток для плеера. `quality` — высота кадра
@@ -85,11 +96,7 @@ pub async fn page_handles(url: &str) -> bool {
 /// (мы отдаём master-плейлист, иначе пропадёт звук).
 pub async fn resolve(url: &str, quality: Option<u32>) -> Result<String, String> {
     let url = Url::parse(url.trim()).map_err(|_| "Не получилось разобрать ссылку".to_string())?;
-    let client = reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .timeout(TIMEOUT)
-        .build()
-        .map_err(|e| format!("Не удалось подготовить загрузку: {e}"))?;
+    let client = http_client()?;
 
     if url.host_str().is_some_and(is_utv_host) {
         resolve_utv(&client, &url, quality).await
@@ -102,7 +109,10 @@ pub async fn resolve(url: &str, quality: Option<u32>) -> Result<String, String> 
 /// (`None` — хватит стандартного плеера). CDN плеера embf требует браузерный.
 pub fn stream_user_agent(url: &str) -> Option<&'static str> {
     let host = Url::parse(url).ok()?.host_str()?.to_ascii_lowercase();
-    (host == "interkh.com" || host.ends_with(".interkh.com")).then_some(USER_AGENT)
+    if host == "127.0.0.1" || is_utv_host(&host) {
+        return None;
+    }
+    Some(USER_AGENT)
 }
 
 async fn resolve_utv(
@@ -149,12 +159,26 @@ async fn resolve_lordfilm(client: &reqwest::Client, url: &Url) -> Result<String,
     let candidates: Vec<&Part> = if choice.part.is_some() {
         vec![selected]
     } else {
-        parts.iter().take(5).collect()
+        parts.iter().take(8).collect()
     };
 
     // Если часть не выбрана, переберём несколько первых: вдруг первая без потока.
     for part in candidates {
         let embed = embed_for(&part.embed, choice.season, choice.episode.as_deref());
+        if crate::players::is_extra_player(&embed) {
+            if let Ok(stream) = crate::players::resolve(
+                client,
+                &embed,
+                Some(url.as_str()),
+                choice.season,
+                choice.episode.as_deref(),
+            )
+            .await
+            {
+                return Ok(stream);
+            }
+            continue;
+        }
         let Ok((embed, html)) = fetch_player_html(client, &embed).await else {
             continue;
         };
@@ -220,27 +244,49 @@ pub struct LordfilmEpisode {
 pub async fn lordfilm_catalog(url: String) -> Result<LordfilmCatalog, String> {
     let url = Url::parse(url.trim()).map_err(|_| "Не получилось разобрать ссылку".to_string())?;
     if url.host_str().is_some_and(is_utv_host)
-        || !can_probe_page(&url) && !is_lordfilm_url(&url) && !url.host_str().is_some_and(is_zona_host)
+        || !can_probe_page(&url)
+            && !is_lordfilm_url(&url)
+            && !url.host_str().is_some_and(is_zona_host)
+            && !crate::players::is_extra_player(&url)
     {
         return Err("Это не страница Lordfilm".into());
     }
-    let client = reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .timeout(TIMEOUT)
-        .build()
-        .map_err(|e| format!("Не удалось подготовить загрузку: {e}"))?;
+    let client = http_client()?;
     let choice = choice_from(&url);
     let parts = lordfilm_parts(&client, &url).await?;
     let selected = select_part(&parts, choice.part.as_deref())?;
     let selected_id = selected.id.clone();
     let selected_name = selected.name.clone();
     let embed = embed_for(&selected.embed, choice.season, choice.episode.as_deref());
-    let html = fetch_player_html(&client, &embed)
-        .await
-        .map(|(_, html)| html)
-        .unwrap_or_default();
-    let mut seasons = catalog_seasons(&html);
-    if seasons.is_empty() && !is_stream_player(&url) {
+    let extra = crate::players::is_extra_player(&embed);
+    let html = if extra {
+        String::new()
+    } else {
+        fetch_player_html(&client, &embed)
+            .await
+            .map(|(_, html)| html)
+            .unwrap_or_default()
+    };
+    let mut seasons = if extra {
+        crate::players::catalog(&client, &embed, Some(url.as_str()))
+            .await
+            .into_iter()
+            .map(|season| LordfilmSeason {
+                season: season.season,
+                episodes: season
+                    .episodes
+                    .into_iter()
+                    .map(|episode| LordfilmEpisode {
+                        episode: episode.episode,
+                        title: episode.title,
+                    })
+                    .collect(),
+            })
+            .collect()
+    } else {
+        catalog_seasons(&html)
+    };
+    if seasons.is_empty() && !is_stream_player(&url) && !extra {
         if let Ok(page) = fetch(&client, &clean_page_url(&url)).await {
             seasons = seasons_from_page(&page);
         }
@@ -274,8 +320,8 @@ fn is_stream_player(url: &Url) -> bool {
     let host = host.to_ascii_lowercase();
     url.path().starts_with("/embed/")
         && host.starts_with("api.")
-        && (host.ends_with(".ws") || host.ends_with(".net"))
         && host.bytes().filter(|b| *b == b'.').count() == 2
+        && !host.ends_with(".local")
 }
 
 fn player_referer(url: &Url) -> String {
@@ -312,7 +358,17 @@ fn embed_fallbacks(embed: &Url) -> Vec<Url> {
     if !is_stream_player(embed) {
         return urls;
     }
-    for host in ["api.namy.ws", "api.datavex.ws", "api.embf.net", "api.variyt.ws"] {
+    for host in [
+        "api.namy.ws",
+        "api.datavex.ws",
+        "api.nextembed.ws",
+        "api.embf.net",
+        "api.variyt.ws",
+        "api.delivembd.ws",
+        "api.bhcesh.me",
+        "api.kinogram.best",
+        "api.luxembd.ws",
+    ] {
         if embed.host_str() == Some(host) {
             continue;
         }
@@ -367,38 +423,56 @@ fn parts_from_films(films: &[serde_json::Value]) -> Vec<Part> {
 
 fn film_embed(film: &serde_json::Value) -> Option<Url> {
     let players = film.get("players")?.as_array()?;
+    let mut extra = None;
     for player in players {
         let raw = player.get("url").and_then(|url| url.as_str())?;
-        let Ok(url) = Url::parse(raw) else {
+        let raw = if raw.starts_with("//") {
+            format!("https:{raw}")
+        } else {
+            raw.to_string()
+        };
+        let Ok(url) = Url::parse(&raw) else {
             continue;
         };
         if is_stream_player(&url) {
             return Some(url);
         }
+        if extra.is_none() && crate::players::is_extra_player(&url) {
+            extra = Some(url);
+        }
     }
-    None
+    extra
 }
 
 async fn lordfilm_parts(client: &reqwest::Client, url: &Url) -> Result<Vec<Part>, String> {
-    if is_stream_player(url) {
+    if is_stream_player(url) || crate::players::is_extra_player(url) {
         return Ok(vec![Part {
             id: player_part_id(url),
-            name: "Плеер".into(),
+            name: crate::players::family_of(url)
+                .map(|family| family.label().to_string())
+                .unwrap_or_else(|| "Плеер".into()),
             embed: clean_page_url(url),
         }]);
     }
     let page = fetch(client, &clean_page_url(url)).await?;
+    let mut parts = Vec::new();
     if let Some(data) = attr_value(&page, "data-player") {
         if let Some(json) = base64_decode(&data).and_then(|bytes| String::from_utf8(bytes).ok()) {
             if let Ok(films) = serde_json::from_str::<Vec<serde_json::Value>>(&json) {
-                let parts = parts_from_films(&films);
-                if !parts.is_empty() {
-                    return Ok(parts);
-                }
+                parts = parts_from_films(&films);
             }
         }
     }
-    let parts = parts_from_markup(&page);
+    if parts.is_empty() {
+        parts = parts_from_markup(&page);
+    } else {
+        append_extra_parts(&mut parts, &page);
+    }
+    parts.sort_by_key(|part| {
+        crate::players::family_of(&part.embed)
+            .map(|family| family.rank())
+            .unwrap_or(9)
+    });
     if parts.is_empty() {
         return Err("На этой странице нет плеера — открой страницу фильма".into());
     }
@@ -781,21 +855,64 @@ async fn fetch_with_referer(
     url: &Url,
     referer: Option<&str>,
 ) -> Result<String, String> {
+    match fetch_page(client, url, referer).await {
+        Ok(html) if crate::captcha::looks_like_challenge(&html) => {
+            crate::captcha::ask_user(url).await?;
+            let html = fetch_page(client, url, referer)
+                .await
+                .map_err(|error| error.message)?;
+            if crate::captcha::looks_like_challenge(&html) {
+                Err("Проверка сайта не пройдена".into())
+            } else {
+                Ok(html)
+            }
+        }
+        Err(error) if error.challenge => {
+            crate::captcha::ask_user(url).await?;
+            let html = fetch_page(client, url, referer)
+                .await
+                .map_err(|error| error.message)?;
+            if crate::captcha::looks_like_challenge(&html) {
+                Err("Проверка сайта не пройдена".into())
+            } else {
+                Ok(html)
+            }
+        }
+        Ok(html) => Ok(html),
+        Err(error) => Err(error.message),
+    }
+}
+
+struct FetchPageError {
+    message: String,
+    challenge: bool,
+}
+
+async fn fetch_page(
+    client: &reqwest::Client,
+    url: &Url,
+    referer: Option<&str>,
+) -> Result<String, FetchPageError> {
     let mut request = client.get(url.clone());
     if let Some(referer) = referer {
         request = request.header("Referer", referer);
     }
-    let response = request
-        .send()
-        .await
-        .map_err(|e| format!("Сайт не отвечает: {e}"))?;
-    if !response.status().is_success() {
-        return Err(format!("Сайт ответил ошибкой {}", response.status().as_u16()));
+    let response = request.send().await.map_err(|e| FetchPageError {
+        message: format!("Сайт не отвечает: {e}"),
+        challenge: false,
+    })?;
+    let status = response.status();
+    let html = response.text().await.map_err(|e| FetchPageError {
+        message: format!("Не удалось загрузить страницу: {e}"),
+        challenge: false,
+    })?;
+    if !status.is_success() {
+        return Err(FetchPageError {
+            challenge: crate::captcha::looks_like_challenge(&html),
+            message: format!("Сайт ответил ошибкой {}", status.as_u16()),
+        });
     }
-    response
-        .text()
-        .await
-        .map_err(|e| format!("Не удалось загрузить страницу: {e}"))
+    Ok(html)
 }
 
 fn is_utv_host(host: &str) -> bool {
@@ -803,18 +920,49 @@ fn is_utv_host(host: &str) -> bool {
     host == "u-tv.ru" || host.ends_with(".u-tv.ru")
 }
 
-fn is_zona_host(host: &str) -> bool {
-    let host = host.to_ascii_lowercase();
+fn site_label(host: &str) -> Option<&str> {
+    if !(4..=253).contains(&host.len()) {
+        return None;
+    }
     let labels: Vec<&str> = host.split('.').collect();
-    if labels.len() < 2 {
-        return false;
+    if !(2..=5).contains(&labels.len()) {
+        return None;
+    }
+    for label in &labels {
+        let bytes = label.as_bytes();
+        if bytes.is_empty()
+            || bytes.len() > 63
+            || !bytes[0].is_ascii_alphanumeric()
+            || !bytes[bytes.len() - 1].is_ascii_alphanumeric()
+            || !bytes
+                .iter()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+            || label.starts_with("xn--")
+        {
+            return None;
+        }
     }
     let tld = labels[labels.len() - 1];
-    let sld = if labels.len() >= 3 && tld.len() == 2 && matches!(labels[labels.len() - 2], "co" | "com" | "net" | "org" | "pp")
+    if !(2..=24).contains(&tld.len())
+        || !tld.bytes().all(|b| b.is_ascii_lowercase())
+        || matches!(
+            tld,
+            "localhost" | "local" | "internal" | "home" | "lan" | "arpa" | "invalid" | "test" | "example"
+        )
     {
+        return None;
+    }
+    Some(if labels.len() >= 3 && tld.len() == 2 && matches!(labels[labels.len() - 2], "co" | "com" | "net" | "org" | "pp") {
         labels[labels.len() - 3]
     } else {
         labels[labels.len() - 2]
+    })
+}
+
+fn is_zona_host(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    let Some(sld) = site_label(&host) else {
+        return false;
     };
     sld.split('-').any(|part| {
         part.strip_prefix("zona").is_some_and(|rest| {
@@ -827,18 +975,18 @@ fn is_zona_host(host: &str) -> bool {
 
 fn is_lordfilm_host(host: &str) -> bool {
     let host = host.to_ascii_lowercase();
-    is_named_mirror(&host, "lordfilm.ru")
-        || is_named_mirror(&host, "lordserials.ru")
-        || is_named_mirror(&host, "lordserial.ru")
-}
-
-fn is_named_mirror(host: &str, domain: &str) -> bool {
-    host == domain || host.ends_with(&format!(".{domain}")) || host.ends_with(&format!("-{domain}"))
+    if host == "filmlord.tv" || host.ends_with(".filmlord.tv") {
+        return false;
+    }
+    let Some(sld) = site_label(&host) else {
+        return false;
+    };
+    sld.contains("lordfilm") || sld.contains("lordserial") || sld.contains("filmlord")
 }
 
 fn is_lordfilm_url(url: &Url) -> bool {
     match url.host_str() {
-        Some(_) if is_stream_player(url) => true,
+        Some(_) if is_stream_player(url) || crate::players::is_extra_player(url) => true,
         Some(host) => is_lordfilm_host(host),
         None => false,
     }
@@ -910,24 +1058,49 @@ fn parts_from_markup(html: &str) -> Vec<Part> {
             embed,
         });
     }
+    append_extra_parts(&mut parts, &html);
     parts
+}
+
+fn append_extra_parts(parts: &mut Vec<Part>, html: &str) {
+    for embed in crate::players::extra_players_in(html) {
+        let id = player_part_id(&embed);
+        if parts.iter().any(|part: &Part| part.id == id || part.embed.as_str() == embed.as_str()) {
+            continue;
+        }
+        let name = crate::players::family_of(&embed)
+            .map(|family| family.label().to_string())
+            .unwrap_or_else(|| "Плеер".into());
+        parts.push(Part { id, name, embed });
+    }
 }
 
 fn stream_players_in(html: &str) -> Vec<Url> {
     let mut found = Vec::new();
     let mut from = 0;
-    while let Some(pos) = html[from..].find("https://api.") {
+    while let Some(pos) = html[from..].find("api.") {
         let start = from + pos;
+        let prefix = if html[..start].ends_with("https://") {
+            "https://"
+        } else if html[..start].ends_with("http://") {
+            "http://"
+        } else if html[..start].ends_with("//") {
+            "https://"
+        } else {
+            from = start + "api.".len();
+            continue;
+        };
         let rest = &html[start..];
         let end = rest
             .find(|c: char| c == '"' || c == '\'' || c == '<' || c == '>' || c == ' ' || c == '\\')
             .unwrap_or(rest.len());
-        if let Ok(url) = Url::parse(&rest[..end]) {
+        let raw = format!("{prefix}{}", &rest[..end]);
+        if let Ok(url) = Url::parse(&raw) {
             if is_stream_player(&url) {
                 found.push(url);
             }
         }
-        from = start + "https://api.".len();
+        from = start + "api.".len();
     }
     found
 }
@@ -1238,6 +1411,17 @@ index-s02496-v1-a1.m3u8
         assert!(handles("https://lordfilm.ru/film/123.html"));
         assert!(handles("https://rik-and-morti-lordserials.ru/?ysclid=mydlsawowj9817035"));
         assert!(handles("https://lordserials.ru/"));
+        assert!(handles("https://mg.lordfilm.md/serialy/20284-mentalist-2008.html"));
+        assert!(handles(
+            "https://bibliotekari-lordfilmi.ru/film/bratya-iz-grimsbi-2016/?ysclid=myeinlgogt534722407"
+        ));
+        assert!(handles("https://mirror-lordfilme.ru/film/123"));
+        assert!(handles("https://lordserialz.ru/"));
+        assert!(handles("https://mirror-filmlordi.ru/film/123"));
+        assert!(!handles("https://filmlord.tv/movie/"));
+        assert!(!handles("https://lordfilm.evil.co.uk/"));
+        assert!(!handles("https://lordfilm.localhost/"));
+        assert!(!handles("https://xn--lordfilm-test.ru/"));
         assert!(handles("https://zona.movie/series/harry-potter-56732/"));
         assert!(handles("https://ru8.zona-tv.link/"));
         assert!(!handles("https://arizona.edu/"));
@@ -1246,6 +1430,7 @@ index-s02496-v1-a1.m3u8
         assert!(handles("https://api.namy.ws/embed/movie/301?season=1&episode=1"));
         assert!(handles("https://api.datavex.ws/embed/movie/301?sharing=false"));
         assert!(handles("https://api.variyt.ws/embed/movie/301?season=1"));
+        assert!(handles("https://api.bhcesh.me/embed/kp/1"));
         assert!(!handles("https://api.embf.net/other"));
         assert!(!handles("https://api.namy.ws/other"));
         assert!(!handles("https://api.datavex.ws/other"));
@@ -1257,8 +1442,8 @@ index-s02496-v1-a1.m3u8
         assert!(fallbacks
             .iter()
             .all(|url| url.path() == "/embed/movie/301" && url.query() == Some("season=1")));
-        assert!(!handles("https://notlordfilm.ru/film/123"));
-        assert!(!handles("https://notlordserials.ru/film/123"));
+        assert!(handles("https://notlordfilm.ru/film/123"));
+        assert!(handles("https://notlordserials.ru/film/123"));
         assert!(!handles("https://www.youtube.com/watch?v=x"));
     }
 
@@ -1266,7 +1451,7 @@ index-s02496-v1-a1.m3u8
     fn reads_lordserials_page_players_and_episode_path() {
         let html = r#"
             <title>Рик и Морти</title>
-            <iframe src="https://api.datavex.ws/embed/movie/301?season=1&amp;episode=2"></iframe>
+            <iframe src="//api.datavex.ws/embed/movie/301?season=1&amp;episode=2"></iframe>
             <button onclick="setPlayer(this, 'https://looking.as.newplayjj.com:9443/?token=1')">Плеер 2</button>
             <a href="/season-1/episode-2" data-json="[{&#039;src&#039;:&#039;https://api.datavex.ws/embed/movie/301?season=1&amp;episode=2&#039;}]">2 серия</a>
         "#;
@@ -1276,6 +1461,15 @@ index-s02496-v1-a1.m3u8
         assert_eq!(parts[0].name, "Рик и Морти");
         assert!(parts[0].embed.as_str().starts_with("https://api.datavex.ws/embed/movie/301"));
         assert!(page_has_stream_player(html));
+        let lazy = r#"
+            <title>Братья из Гримсби</title>
+            <iframe data-lazy-src="https://api.zenithjs.ws/embed/movie/1354"></iframe>
+            <iframe data-lazy-src="https://attorney-as.stloadi.live?token_movie=abc&amp;token=def"></iframe>
+        "#;
+        let lazy_parts = parts_from_markup(lazy);
+        assert_eq!(lazy_parts.len(), 2);
+        assert_eq!(lazy_parts[0].embed.as_str(), "https://api.zenithjs.ws/embed/movie/1354");
+        assert!(lazy_parts[1].embed.as_str().contains("token_movie=abc"));
         let choice = choice_from(
             &Url::parse("https://rik-and-morti-lordserials.ru/season-1/episode-2?ysclid=1").unwrap(),
         );
@@ -1463,6 +1657,29 @@ index-s02496-v1-a1.m3u8
         assert!(stream_user_agent("https://cdnr.interkh.com/07_20_26/x/master.m3u8?a=1").is_some());
         assert!(stream_user_agent("https://x-bc.interkh.com/x/master.m3u8").is_some());
         assert!(stream_user_agent("https://media.u-tv.ru/videos/1/master.m3u8").is_none());
-        assert!(stream_user_agent("https://notinterkh.com/master.m3u8").is_none());
+        assert!(stream_user_agent("https://cdn-400.fotpro135alto.com/stream2/x/index.m3u8").is_some());
+        assert!(stream_user_agent("http://127.0.0.1:9/cdn/x").is_none());
+    }
+
+    #[test]
+    fn recognises_extra_player_links() {
+        assert!(handles(
+            "https://vid1709237402.fotpro135alto.com/serial/abc/iframe"
+        ));
+        assert!(handles(
+            "https://cdn.lordfilm64.com/?token_movie=aa&token=bb"
+        ));
+        assert!(handles(
+            "https://kodikplayer.com/serial/40036/ec2d532f011c0a60f57cd1099dbdf1ac/720p"
+        ));
+        assert!(handles(
+            "https://kodikplayer.com/find-player?kinopoiskID=749374"
+        ));
+        assert!(handles(
+            "https://kurolesya.link/balancer-api/iframe?movie_id=2368&token=abc"
+        ));
+        assert!(!handles("https://www.youtube.com/embed/abc"));
+        let html = r#"<iframe src="https://vid1.fotpro135alto.com/serial/hash/iframe"></iframe>"#;
+        assert!(page_has_stream_player(html));
     }
 }

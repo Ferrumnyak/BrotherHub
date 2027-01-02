@@ -40,13 +40,26 @@ test("Прямые ссылки LordFilm не перехватываются в 
   assert.equal(isDirectSiteUrl("https://sub.lordfilm.ru/1"), true);
   assert.equal(isDirectSiteUrl("https://rik-and-morti-lordserials.ru/?ysclid=mydlsawowj9817035"), true);
   assert.equal(isDirectSiteUrl("https://lordserials.ru/"), true);
+  assert.equal(isDirectSiteUrl("https://mg.lordfilm.md/serialy/20284-mentalist-2008.html"), true);
+  assert.equal(isDirectSiteUrl("https://bibliotekari-lordfilmi.ru/film/bratya-iz-grimsbi-2016/?ysclid=myeinlgogt534722407"), true);
+  assert.equal(isDirectSiteUrl("https://mirror-lordfilme.ru/film/123"), true);
+  assert.equal(isDirectSiteUrl("https://lordserialz.ru/"), true);
+  assert.equal(isDirectSiteUrl("https://mirror-filmlordi.ru/film/123"), true);
   assert.equal(isDirectSiteUrl("https://filmlord.tv/movie/"), false);
   assert.equal(isDirectSiteUrl("https://zona.movie/series/harry-potter-56732/"), true);
   assert.equal(isDirectSiteUrl("https://ru8.zona-tv.link/"), true);
   assert.equal(isDirectSiteUrl("https://w140.zona.plus/movies/1"), true);
-  assert.equal(isDirectSiteUrl("https://notlordfilm.ru/film/123"), false);
-  assert.equal(isDirectSiteUrl("https://notlordserials.ru/film/123"), false);
+  assert.equal(isDirectSiteUrl("https://notlordfilm.ru/film/123"), true);
+  assert.equal(isDirectSiteUrl("https://notlordserials.ru/film/123"), true);
   assert.equal(isDirectSiteUrl("https://arizona.edu/"), false);
+  assert.equal(isDirectSiteUrl("https://vid1.fotpro135alto.com/serial/hash/iframe"), true);
+  assert.equal(isDirectSiteUrl("https://cdn.lordfilm64.com/?token_movie=aa&token=bb"), true);
+  assert.equal(isDirectSiteUrl("https://kodikplayer.com/serial/40036/hash/720p"), true);
+  assert.equal(isDirectSiteUrl("https://kodikplayer.com/find-player?kinopoiskID=749374"), true);
+  assert.equal(isDirectSiteUrl("https://675812196.videoframe2.com/embed-kp/412344"), true);
+  assert.equal(isDirectSiteUrl("https://kurolesya.link/balancer-api/iframe?movie_id=2368&token=abc"), true);
+  assert.equal(isDirectSiteUrl("https://64650e1b.obrut.show/embed/UTN/content/QN4IjN"), true);
+  assert.equal(isDirectSiteUrl("https://www.youtube.com/embed/abc"), false);
 });
 
 test("Комнате достаётся карточка без параметров, ссылок плеера и фрагмента", () => {

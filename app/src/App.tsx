@@ -676,6 +676,7 @@ export default function App() {
   const [showThemes, setShowThemes] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [siteCheck, setSiteCheck] = useState<string | null>(null);
 
   const [joinedRoom, setJoinedRoom] = useState<string | null>(null);
   const [me, setMe] = useState<MemberId | null>(null);
@@ -1177,6 +1178,8 @@ export default function App() {
     listen<ServerMsg>("server-message", (e) => onMessage(e.payload)).then(keep);
     listen<PlayerStatus>("player-status", (e) => setPlayer(e.payload)).then(keep);
     listen<string>("player-error", (e) => setError(e.payload)).then(keep);
+    listen<string>("site-check", (e) => setSiteCheck(e.payload)).then(keep);
+    listen("site-check-done", () => setSiteCheck(null)).then(keep);
     listen<boolean>("ptt", (e) => setPttActive(e.payload)).then(keep);
     listen<number>("ptt-captured", (e) => acceptKey(e.payload)).then(keep);
     listen("mute-toggle", () => setMicOn((on) => !on)).then(keep);
@@ -3686,6 +3689,11 @@ export default function App() {
         />
         )}
         {centerDock && dock}
+        {siteCheck && !chatOpen && (
+          <p className="error stage-error" role="alert">
+            {siteCheck}
+          </p>
+        )}
         {error && !chatOpen && (
           <p className="error stage-error" onClick={() => setError(null)} title="Скрыть">
             {error}
@@ -4146,6 +4154,11 @@ export default function App() {
             </>
           )}
 
+          {siteCheck && (
+            <p className="error side-error" role="alert">
+              {siteCheck}
+            </p>
+          )}
           {error && (
             <p className="error side-error" onClick={() => setError(null)} title="Скрыть">
               {error}
